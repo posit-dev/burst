@@ -1469,12 +1469,27 @@ static bool has_test_xattr(const char *path) {
     return len == 2 && memcmp(value, "v1", 2) == 0;
 }
 
+// Leaves a 1000-byte file with mode 0600 where an entry will be extracted, as a previous
+// version of a restored tree would. Extraction must cut it to the archived size.
+static void create_stale_file(const char *name) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", test_output_dir, name);
+    FILE *f = fopen(path, "w");
+    TEST_ASSERT_NOT_NULL(f);
+    for (int i = 0; i < 1000; i++) {
+        fputc('x', f);
+    }
+    fclose(f);
+    TEST_ASSERT_EQUAL(0, chmod(path, 0600));
+}
+
 // A file that starts and ends in one part gets its metadata when that part closes it.
 void test_metadata_applied_at_close(void) {
     struct central_dir_parse_result *cd = create_test_cd_result("meta.txt", 0, 0, 100);
     add_test_metadata(&cd->files[0], 0100640);
     cd->files[0].may_span_parts = false;
 
+    create_stale_file("meta.txt");  // Not created by this extraction, so O_EXCL fails
     extract_one_file(cd, "meta.txt");
 
     char path[512];
@@ -1483,6 +1498,7 @@ void test_metadata_applied_at_close(void) {
     TEST_ASSERT_EQUAL(0, stat(path, &st));
     TEST_ASSERT_EQUAL_HEX32(0640, st.st_mode & 07777);
     TEST_ASSERT_EQUAL_INT64(TEST_MTIME, st.st_mtime);
+    TEST_ASSERT_EQUAL_INT64(100, st.st_size);  // The stale file's tail is gone
     TEST_ASSERT_TRUE(has_test_xattr(path));
 
     free(cd->files[0].xattrs);
@@ -1495,6 +1511,7 @@ void test_metadata_deferred_for_file_that_may_span(void) {
     add_test_metadata(&cd->files[0], 0100640);
     cd->files[0].may_span_parts = true;
 
+    create_stale_file("span.txt");
     extract_one_file(cd, "span.txt");
 
     char path[512];
@@ -1503,6 +1520,8 @@ void test_metadata_deferred_for_file_that_may_span(void) {
     TEST_ASSERT_EQUAL(0, stat(path, &st));
     TEST_ASSERT_NOT_EQUAL(TEST_MTIME, st.st_mtime);
     TEST_ASSERT_FALSE(has_test_xattr(path));
+    // Another part may still be writing, so the size is only fixed once all parts finish
+    TEST_ASSERT_EQUAL_INT64(1000, st.st_size);
 
     apply_deferred_metadata(cd, test_output_dir);
 
