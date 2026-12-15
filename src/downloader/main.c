@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <getopt.h>
+#include <sys/stat.h>
 
 static void print_usage(const char *program_name) {
     printf("Usage: %s [OPTIONS]\n", program_name);
@@ -429,6 +430,10 @@ int main(int argc, char **argv) {
 #ifdef BURST_PROFILE
     burst_profile_init();
 #endif
+
+    // Entries are created with their archived modes, so the umask must not strip bits from them.
+    // Set before any thread starts: the stream processor reads it once.
+    umask(0);
 
     const char *bucket = NULL;
     const char *key = NULL;

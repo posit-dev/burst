@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdbool.h>
+#include <time.h>
+#include <sys/stat.h>
 #include <zstd.h>
 
 // Constants
@@ -30,8 +32,10 @@ struct file_entry {
     uint32_t unix_mode;  // Full mode including file type (S_IFREG, S_IFLNK, etc.)
     uint32_t uid;
     uint32_t gid;
-    int64_t mtime;           // Unix seconds, written as an extended timestamp extra field
+    struct timespec mtime;   // Written as an extended timestamp extra field (whole seconds)
+    struct timespec atime;   // Written only in the NTFS extra field
     bool has_mtime;          // False until burst_writer_set_entry_attrs; no timestamp field is written
+    bool has_ntfs_times;     // Also write an NTFS (0x000A) extra field
     uint8_t *xattr_field;    // Complete extended-attributes extra field, or NULL
     size_t xattr_field_len;
     // ZIP64 tracking
@@ -44,6 +48,9 @@ struct burst_writer {
     uint64_t current_offset;
     ZSTD_CCtx *zstd_ctx;
     int compression_level;
+    // Also write NTFS (0x000A) times, with 100 ns resolution and no 2038 limit. Off by default:
+    // it adds 36 bytes to each central directory entry.
+    bool ntfs_timestamps;
 
     // File tracking
     struct file_entry *files;
@@ -121,10 +128,11 @@ int burst_writer_add_directory(struct burst_writer *writer,
                                 uint32_t uid,
                                 uint32_t gid);
 
-// Record mtime and extended attributes for the entry added most recently.
+// Record times and extended attributes for the entry added most recently.
 // path: file on disk to read extended attributes from (symlinks are not followed)
+// st: the file's lstat result, for its mtime and atime
 // Returns 0 on success, -1 if there is no entry or reading attributes failed.
-int burst_writer_set_entry_attrs(struct burst_writer *writer, const char *path, int64_t mtime);
+int burst_writer_set_entry_attrs(struct burst_writer *writer, const char *path, const struct stat *st);
 
 int burst_writer_finalize(struct burst_writer *writer);
 

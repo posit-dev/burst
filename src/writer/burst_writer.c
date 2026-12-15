@@ -678,6 +678,9 @@ static size_t calculate_cdfh_size(const struct file_entry *entry) {
     if (entry->has_mtime) {
         size += ZIP_EXTRA_TIMESTAMP_SIZE;
     }
+    if (entry->has_ntfs_times) {
+        size += ZIP_EXTRA_NTFS_SIZE;
+    }
     size += entry->xattr_field_len;
 
     // ZIP64 extra field if needed (each field present adds 8 bytes)
@@ -749,13 +752,15 @@ static uint32_t find_first_cdfh_in_tail(const struct burst_writer *writer,
 // timestamp and ZIP64 fields, so attributes past this budget are dropped with a warning.
 #define XATTR_FIELD_MAX 65000
 
-int burst_writer_set_entry_attrs(struct burst_writer *writer, const char *path, int64_t mtime) {
-    if (!writer || writer->num_files == 0) {
+int burst_writer_set_entry_attrs(struct burst_writer *writer, const char *path, const struct stat *st) {
+    if (!writer || writer->num_files == 0 || !st) {
         return -1;
     }
     struct file_entry *entry = &writer->files[writer->num_files - 1];
-    entry->mtime = mtime;
+    entry->mtime = st->st_mtim;
+    entry->atime = st->st_atim;
     entry->has_mtime = true;
+    entry->has_ntfs_times = writer->ntfs_timestamps;
 
     ssize_t names_len = llistxattr(path, NULL, 0);
     if (names_len < 0) {

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <sys/types.h>
 
 // Forward declaration
 struct central_dir_parse_result;
@@ -74,6 +75,20 @@ enum processor_state {
 };
 
 /**
+ * What a newly created inode looks like, so restoring an entry can skip
+ * chown/chmod calls that would not change it.
+ */
+struct restore_identity {
+    uid_t euid;
+    gid_t egid;
+    mode_t umask;
+    // A new inode is owned by euid:egid and has the mode it was created with, less the umask.
+    // False if a parent directory may be setgid (then a new inode takes the directory's group
+    // and setgid bit) or have a default ACL (then the ACL decides the new inode's mode).
+    bool new_inode_owner_known;
+};
+
+/**
  * Context for a file being written.
  * Tracks file descriptor and write progress.
  */
@@ -94,6 +109,10 @@ struct file_context {
     bool has_unix_extra;        // True if uid/gid should be applied
     bool is_symlink;            // True if this is a symlink (handled differently)
     bool is_directory;          // True if this is a directory entry (filename ends with '/')
+    bool created;               // True if this processor created the inode (O_EXCL, mkdir or symlink)
+    mode_t create_mode;         // Mode passed to open or mkdir when creating it
+    bool defer_metadata;        // True if apply_deferred_metadata finishes this entry instead of close
+    const struct file_metadata *meta;  // Borrowed from cd_result: xattrs and mtime
 
     // Symlink content buffer (for STORE-method symlinks)
     uint8_t *symlink_buffer;    // Buffer for symlink target path
@@ -121,6 +140,12 @@ struct part_processor_state {
     // Current file being processed
     struct file_context *current_file;
 
+    // Directory most recently made sure to exist, without trailing slash (allocated, or NULL)
+    char *last_directory;
+
+    // Owner and mode a new inode gets, to skip chown/chmod calls that would change nothing
+    struct restore_identity identity;
+
     // Frame buffer for handling partial frames across callbacks
     uint8_t *frame_buffer;
     size_t frame_buffer_capacity;
@@ -137,6 +162,22 @@ struct part_processor_state {
     int error_code;
     char error_message[256];
 };
+
+/**
+ * Fill in a restore_identity for extracting entries of cd_result into output_dir.
+ */
+void restore_identity_init(struct restore_identity *id,
+                           const struct central_dir_parse_result *cd_result,
+                           const char *output_dir);
+
+/**
+ * Finish the entries whose metadata could not be applied when they were closed:
+ * directories (creating a child moves a directory's mtime) and files that may span
+ * parts (a later write would clear security.capability and move the mtime).
+ *
+ * Must run after every part has been written. Failures are warnings.
+ */
+void apply_deferred_metadata(const struct central_dir_parse_result *result, const char *output_dir);
 
 /**
  * Information about a detected frame.

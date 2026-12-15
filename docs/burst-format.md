@@ -324,15 +324,18 @@ Extra fields in each central directory header, in this order:
 |----|------|----------|
 | `0x7875` | Info-ZIP Unix | Version 1, 4-byte uid, 4-byte gid |
 | `0x5455` | Info-ZIP extended timestamp | Flags `0x01`, then mtime as signed 32-bit Unix seconds |
+| `0x000A` | PKWARE NTFS times | Only with `burst-writer --ntfs-times`. Reserved (4), tag `1`, size `24`, then mtime, atime and mtime again as creation time, each a 64-bit count of 100 ns intervals since 1601 |
 | `0x0001` | ZIP64 | Only when a size or offset exceeds 32 bits |
 | `0x4258` | BURST extended attributes | Only when the entry has xattrs. Version byte `1`, then for each attribute: name length (1 byte), name, value length (2 bytes, LE), value |
 
 The `0x4258` field appears only in the central directory. All extra fields of one header share
 the 16-bit extra field length, so the writer drops attributes that would exceed it, with a warning.
 
-The downloader applies mtimes and extended attributes after every part has been written:
-on Linux, any write to a file clears its `security.capability` xattr and moves its mtime, and a
-file spanning several parts can still be receiving data after the part that closes it finishes.
+On Linux, any write to a file clears its `security.capability` xattr and moves its mtime, and
+creating an entry moves its directory's mtime. So the downloader applies mtimes and extended
+attributes to a file when the part holding it closes it, except for the last file starting in
+each part, which may continue into later parts: those files, and all directories, get them after
+every part has been written.
 
 ### End of Central Directory
 

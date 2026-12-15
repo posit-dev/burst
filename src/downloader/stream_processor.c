@@ -12,7 +12,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <libgen.h>
+#include <pthread.h>
+#include <sys/xattr.h>
+#include <time.h>
 
 // Initial frame buffer capacity (will grow as needed)
 #define INITIAL_FRAME_BUFFER_CAPACITY (256 * 1024)
@@ -32,9 +34,11 @@ static int handle_zstd_frame(struct part_processor_state *state,
 static int handle_data_descriptor(struct part_processor_state *state,
                                   const uint8_t *descriptor_data);
 static int open_output_file(struct part_processor_state *state,
-                            struct file_metadata *file_meta);
+                            struct file_metadata *file_meta,
+                            bool continuation);
 static int close_output_file(struct part_processor_state *state);
-static int ensure_directory_exists(const char *path);
+static int ensure_directory_exists(struct part_processor_state *state, const char *path);
+static void remember_directory(struct part_processor_state *state, const char *dir, size_t dir_len);
 
 
 struct part_processor_state *part_processor_create(
@@ -77,6 +81,7 @@ struct part_processor_state *part_processor_create(
     state->current_file = NULL;
     state->error_code = 0;
     state->error_message[0] = '\0';
+    restore_identity_init(&state->identity, cd_result, output_dir);
 
     return state;
 }
@@ -97,6 +102,7 @@ void part_processor_destroy(struct part_processor_state *state)
         free(state->current_file);
     }
 
+    free(state->last_directory);
     free(state->frame_buffer);
     free(state);
 }
@@ -571,7 +577,7 @@ static int handle_start_of_part_frame(struct part_processor_state *state,
     }
 
     // Open the file for the continuing portion
-    int rc = open_output_file(state, file_meta);
+    int rc = open_output_file(state, file_meta, true);
     if (rc != STREAM_PROC_SUCCESS) {
         return rc;
     }
@@ -623,7 +629,7 @@ static int handle_local_header(struct part_processor_state *state,
     struct file_metadata *file_meta = &state->cd_result->files[entry->file_index];
 
     // Open output file
-    int rc = open_output_file(state, file_meta);
+    int rc = open_output_file(state, file_meta, false);
     if (rc != STREAM_PROC_SUCCESS) {
         return rc;
     }
@@ -688,8 +694,216 @@ static int handle_data_descriptor(struct part_processor_state *state,
     return close_output_file(state);
 }
 
+static mode_t g_process_umask;
+static pthread_once_t g_umask_once = PTHREAD_ONCE_INIT;
+
+static void read_process_umask(void)
+{
+    // umask can only be read by setting it. pthread_once keeps a second thread from reading
+    // the 0 set here.
+    g_process_umask = umask(0);
+    umask(g_process_umask);
+}
+
+void restore_identity_init(struct restore_identity *id,
+                           const struct central_dir_parse_result *cd_result,
+                           const char *output_dir)
+{
+    pthread_once(&g_umask_once, read_process_umask);
+    id->euid = geteuid();
+    id->egid = getegid();
+    id->umask = g_process_umask;
+
+    // In a setgid directory a new inode takes the directory's group (and, for a directory,
+    // its setgid bit). In a directory with a default ACL, a new inode's mode comes from the
+    // ACL instead of the umask. Directories that existed before extraction are assumed to have
+    // neither, apart from output_dir. Archived ACLs are only set by apply_deferred_metadata,
+    // after every entry has been created.
+    struct stat st;
+    bool output_dir_setgid = stat(output_dir, &st) != 0 || (st.st_mode & S_ISGID);
+    bool output_dir_default_acl = getxattr(output_dir, "system.posix_acl_default", NULL, 0) > 0;
+    id->new_inode_owner_known = !output_dir_setgid && !output_dir_default_acl &&
+                                !(cd_result != NULL && cd_result->may_have_setgid_dirs);
+}
+
+/**
+ * Set the entry's owner, then its mode, skipping either call when it would change nothing.
+ * Owner comes first: chown clears setuid, setgid and security.capability on non-directories.
+ * fd < 0 means use the path; symlinks have no mode to set.
+ */
+static void restore_owner_and_mode(const struct restore_identity *id,
+                                   const struct file_context *f, int fd)
+{
+    bool chowned = false;
+    if (f->has_unix_extra && id->euid == 0 &&
+        (!f->created || !id->new_inode_owner_known || f->uid != id->euid || f->gid != id->egid)) {
+        int rc;
+        if (fd >= 0) {
+            rc = fchown(fd, f->uid, f->gid);
+        } else if (f->is_symlink) {
+            rc = lchown(f->filename, f->uid, f->gid);
+        } else {
+            rc = chown(f->filename, f->uid, f->gid);
+        }
+        if (rc != 0) {
+            fprintf(stderr, "Warning: failed to set ownership on %s: %s\n",
+                    f->filename, strerror(errno));
+        }
+        chowned = true;
+    }
+
+    if (!f->has_unix_mode || f->is_symlink) {
+        return;
+    }
+    mode_t want = f->unix_mode & 07777;
+    bool chmod_needed =
+        !f->created ||
+        (f->create_mode & ~id->umask) != want ||
+        !id->new_inode_owner_known ||
+        // Kept from creation only if nothing cleared them since: chown does, and so does a
+        // write by a process without CAP_FSETID
+        ((want & (S_ISUID | S_ISGID)) && (chowned || id->euid != 0));
+    if (!chmod_needed) {
+        return;
+    }
+    int rc = fd >= 0 ? fchmod(fd, want) : chmod(f->filename, want);
+    if (rc != 0) {
+        fprintf(stderr, "Warning: failed to set permissions on %s: %s\n",
+                f->filename, strerror(errno));
+    }
+}
+
+/**
+ * Set the entry's extended attributes, then its mtime. fd < 0 means use the path,
+ * without following a final symlink. Must come after the entry's last write, chown and
+ * truncate, which would clear security.capability or move the mtime.
+ */
+static void apply_xattrs_and_mtime(const struct file_metadata *meta, int fd, const char *path)
+{
+    // name_len (1) | name | value_len (2, LE) | value, repeated
+    const uint8_t *p = meta->xattrs;
+    const uint8_t *end = p ? p + meta->xattrs_len : NULL;
+    char name[256];
+    while (p && p + 1 <= end) {
+        size_t name_len = p[0];
+        if (p + 1 + name_len + 2 > end) {
+            break;
+        }
+        memcpy(name, p + 1, name_len);
+        name[name_len] = '\0';
+        size_t value_len = (size_t)p[1 + name_len] | ((size_t)p[2 + name_len] << 8);
+        const uint8_t *value = p + 3 + name_len;
+        if (value + value_len > end) {
+            break;
+        }
+        int rc = fd >= 0 ? fsetxattr(fd, name, value, value_len, 0)
+                         : lsetxattr(path, name, value, value_len, 0);
+        if (rc != 0) {
+            fprintf(stderr, "Warning: failed to set xattr %s on %s: %s\n", name, path, strerror(errno));
+        }
+        p = value + value_len;
+    }
+
+    if (meta->has_mtime) {
+        struct timespec times[2] = {
+            { .tv_sec = (time_t)meta->mtime, .tv_nsec = meta->mtime_nsec },
+            { .tv_sec = (time_t)meta->mtime, .tv_nsec = meta->mtime_nsec },
+        };
+        int rc = fd >= 0 ? futimens(fd, times)
+                         : utimensat(AT_FDCWD, path, times, AT_SYMLINK_NOFOLLOW);
+        if (rc != 0) {
+            fprintf(stderr, "Warning: failed to set mtime on %s: %s\n", path, strerror(errno));
+        }
+    }
+}
+
+void apply_deferred_metadata(const struct central_dir_parse_result *result, const char *output_dir)
+{
+    if (!result || !output_dir) {
+        return;
+    }
+    uint64_t start_ns = burst_profile_get_time_ns();
+    uint64_t entries = 0;
+    struct restore_identity id;
+    restore_identity_init(&id, result, output_dir);
+
+    size_t dir_len = strlen(output_dir);
+    for (size_t i = 0; i < result->num_files; i++) {
+        const struct file_metadata *meta = &result->files[i];
+        size_t name_len = strlen(meta->filename);
+        bool is_directory = name_len > 0 && meta->filename[name_len - 1] == '/';
+        // Every other entry was finished when its part closed it
+        if (!is_directory && !meta->may_span_parts) {
+            continue;
+        }
+        bool is_regular = !is_directory && !meta->is_symlink;
+        if (!is_regular && !meta->has_mtime && meta->xattrs_len == 0) {
+            continue;
+        }
+
+        size_t path_len = dir_len + 1 + name_len + 1;
+        char *path = malloc(path_len);
+        if (!path) {
+            fprintf(stderr, "Warning: out of memory applying metadata\n");
+            break;
+        }
+        snprintf(path, path_len, "%s/%s", output_dir, meta->filename);
+        entries++;
+
+        if (!is_regular) {
+            // Owner and mode were set when the directory or symlink was created
+            apply_xattrs_and_mtime(meta, -1, path);
+            free(path);
+            continue;
+        }
+
+        int fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            fprintf(stderr, "Warning: failed to open %s to apply metadata: %s\n", path, strerror(errno));
+            free(path);
+            continue;
+        }
+        if (ftruncate(fd, (off_t)meta->uncompressed_size) != 0) {
+            fprintf(stderr, "Warning: failed to truncate %s: %s\n", path, strerror(errno));
+        }
+        // Not created here, so restore_owner_and_mode skips nothing
+        struct file_context f = {
+            .filename = path,
+            .unix_mode = meta->unix_mode,
+            .uid = meta->uid,
+            .gid = meta->gid,
+            .has_unix_mode = meta->has_unix_mode,
+            .has_unix_extra = meta->has_unix_extra,
+        };
+        restore_owner_and_mode(&id, &f, fd);
+        apply_xattrs_and_mtime(meta, fd, path);
+        close(fd);
+        free(path);
+    }
+
+    PROFILE_ADD(g_profile_stats.deferred_metadata_count, entries);
+    PROFILE_ADD(g_profile_stats.deferred_metadata_time_ns, burst_profile_get_time_ns() - start_ns);
+    (void)start_ns;
+    (void)entries;
+}
+
+static int fail_open(struct part_processor_state *state, int error_code, const char *path,
+                     const char *what)
+{
+    snprintf(state->error_message, sizeof(state->error_message), "%s %s: %s",
+             what, path, strerror(errno));
+    free(state->current_file->symlink_buffer);
+    free(state->current_file->filename);
+    free(state->current_file);
+    state->current_file = NULL;
+    state->state = STATE_ERROR;
+    state->error_code = error_code;
+    return error_code;
+}
+
 static int open_output_file(struct part_processor_state *state,
-                            struct file_metadata *file_meta)
+                            struct file_metadata *file_meta,
+                            bool continuation)
 {
     // Close any existing file
     if (state->current_file != NULL) {
@@ -708,12 +922,14 @@ static int open_output_file(struct part_processor_state *state,
         state->error_code = STREAM_PROC_ERR_MEMORY;
         return STREAM_PROC_ERR_MEMORY;
     }
+    struct file_context *f = state->current_file;
+    f->fd = -1;
 
     // Build full output path
     size_t path_len = strlen(state->output_dir) + 1 + strlen(file_meta->filename) + 1;
-    state->current_file->filename = malloc(path_len);
-    if (state->current_file->filename == NULL) {
-        free(state->current_file);
+    f->filename = malloc(path_len);
+    if (f->filename == NULL) {
+        free(f);
         state->current_file = NULL;
         snprintf(state->error_message, sizeof(state->error_message),
                  "Failed to allocate filename");
@@ -721,316 +937,244 @@ static int open_output_file(struct part_processor_state *state,
         state->error_code = STREAM_PROC_ERR_MEMORY;
         return STREAM_PROC_ERR_MEMORY;
     }
-    snprintf(state->current_file->filename, path_len, "%s/%s",
-             state->output_dir, file_meta->filename);
+    snprintf(f->filename, path_len, "%s/%s", state->output_dir, file_meta->filename);
 
     // Check if this is a directory entry (filename ends with '/')
     size_t filename_len = strlen(file_meta->filename);
     bool is_directory = (filename_len > 0 && file_meta->filename[filename_len - 1] == '/');
 
     // Ensure parent directory exists (handles archives with out-of-order directory entries)
-    int rc = ensure_directory_exists(state->current_file->filename);
-    if (rc != 0) {
-        snprintf(state->error_message, sizeof(state->error_message),
-                 "Failed to create parent directory for %s", state->current_file->filename);
-        free(state->current_file->filename);
-        free(state->current_file);
-        state->current_file = NULL;
-        state->state = STATE_ERROR;
-        state->error_code = STREAM_PROC_ERR_IO;
-        return STREAM_PROC_ERR_IO;
+    if (ensure_directory_exists(state, f->filename) != 0) {
+        return fail_open(state, STREAM_PROC_ERR_IO, f->filename, "Failed to create parent directory for");
     }
 
     // Store expected values from central directory
-    state->current_file->expected_total_size = file_meta->uncompressed_size;
-    state->current_file->expected_crc32 = file_meta->crc32;
+    f->expected_total_size = file_meta->uncompressed_size;
+    f->expected_crc32 = file_meta->crc32;
 
     // Copy Unix metadata for permission restoration
-    state->current_file->unix_mode = file_meta->unix_mode;
-    state->current_file->uid = file_meta->uid;
-    state->current_file->gid = file_meta->gid;
-    state->current_file->has_unix_mode = file_meta->has_unix_mode;
-    state->current_file->has_unix_extra = file_meta->has_unix_extra;
-    state->current_file->is_symlink = file_meta->is_symlink;
-    state->current_file->is_directory = is_directory;
+    f->unix_mode = file_meta->unix_mode;
+    f->uid = file_meta->uid;
+    f->gid = file_meta->gid;
+    f->has_unix_mode = file_meta->has_unix_mode;
+    f->has_unix_extra = file_meta->has_unix_extra;
+    f->is_symlink = file_meta->is_symlink;
+    f->is_directory = is_directory;
+    f->meta = file_meta;
+
+    // Directories always finish in apply_deferred_metadata: creating a child moves their mtime.
+    // Other entries finish there only if another part may still write to them.
+    f->defer_metadata = is_directory || continuation || file_meta->may_span_parts;
 
     // Copy ZIP64 tracking from central directory
-    state->current_file->uses_zip64_descriptor = file_meta->uses_zip64_descriptor;
+    f->uses_zip64_descriptor = file_meta->uses_zip64_descriptor;
 
-    // Directories: create the directory and apply permissions, no file to open
+    mode_t want = f->unix_mode & 07777;
+
+    // Directories: create with the final mode, then fix up only what mkdir could not set
     if (is_directory) {
-        state->current_file->fd = -1;  // No file descriptor for directories
-
-        // Create the directory itself (parent dirs already ensured above)
-#ifdef BURST_PROFILE
+        // mkdir ignores setuid/setgid
+        f->create_mode = f->has_unix_mode ? (want & 01777) : 0755;
         int mkdir_result;
         PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
-            mkdir_result = mkdir(state->current_file->filename, 0755);
+            mkdir_result = mkdir(f->filename, f->create_mode);
         });
         PROFILE_COUNT(g_profile_stats.inode_count);
         if (mkdir_result != 0 && errno != EEXIST) {
-#else
-        if (mkdir(state->current_file->filename, 0755) != 0 && errno != EEXIST) {
-#endif
-            snprintf(state->error_message, sizeof(state->error_message),
-                     "Failed to create directory %s: %s", state->current_file->filename, strerror(errno));
-            free(state->current_file->filename);
-            free(state->current_file);
-            state->current_file = NULL;
-            state->state = STATE_ERROR;
-            state->error_code = STREAM_PROC_ERR_IO;
-            return STREAM_PROC_ERR_IO;
+            return fail_open(state, STREAM_PROC_ERR_IO, f->filename, "Failed to create directory");
         }
+        f->created = (mkdir_result == 0);
+        // Its entries usually follow it
+        remember_directory(state, f->filename, strlen(f->filename) - 1);
 
-        // Apply Unix ownership if available and running as root
-        if (state->current_file->has_unix_extra && geteuid() == 0) {
-#ifdef BURST_PROFILE
-            PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
-                (void)chown(state->current_file->filename, state->current_file->uid, state->current_file->gid);
-            });
-            PROFILE_COUNT(g_profile_stats.inode_count);
-#else
-            if (chown(state->current_file->filename, state->current_file->uid, state->current_file->gid) != 0) {
-                fprintf(stderr, "Warning: failed to set ownership on directory %s: %s\n",
-                        state->current_file->filename, strerror(errno));
-            }
-#endif
-        }
-
-        // Apply Unix permissions if available
-        if (state->current_file->has_unix_mode) {
-            mode_t mode = state->current_file->unix_mode & 07777;
-#ifdef BURST_PROFILE
-            PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
-                (void)chmod(state->current_file->filename, mode);
-            });
-            PROFILE_COUNT(g_profile_stats.inode_count);
-#else
-            if (chmod(state->current_file->filename, mode) != 0) {
-                fprintf(stderr, "Warning: failed to set permissions on directory %s: %s\n",
-                        state->current_file->filename, strerror(errno));
-            }
-#endif
-        }
-
+        PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
+            restore_owner_and_mode(&state->identity, f, -1);
+        });
         return STREAM_PROC_SUCCESS;
     }
 
     // Symlinks: allocate buffer for target path instead of opening file
     if (file_meta->is_symlink) {
-        state->current_file->fd = -1;  // No file descriptor for symlinks
-        state->current_file->symlink_buffer_size = file_meta->uncompressed_size + 1;  // +1 for null terminator
-        state->current_file->symlink_buffer = malloc(state->current_file->symlink_buffer_size);
-        if (state->current_file->symlink_buffer == NULL) {
-            snprintf(state->error_message, sizeof(state->error_message),
-                     "Failed to allocate symlink buffer for %s", state->current_file->filename);
-            free(state->current_file->filename);
-            free(state->current_file);
-            state->current_file = NULL;
-            state->state = STATE_ERROR;
-            state->error_code = STREAM_PROC_ERR_MEMORY;
-            return STREAM_PROC_ERR_MEMORY;
+        f->symlink_buffer_size = file_meta->uncompressed_size + 1;  // +1 for null terminator
+        f->symlink_buffer = malloc(f->symlink_buffer_size);
+        if (f->symlink_buffer == NULL) {
+            errno = ENOMEM;
+            return fail_open(state, STREAM_PROC_ERR_MEMORY, f->filename, "Failed to allocate symlink buffer for");
         }
-        state->current_file->symlink_bytes_read = 0;
+        f->symlink_bytes_read = 0;
         return STREAM_PROC_SUCCESS;
     }
 
-    // Regular file: open for writing
-    // Never use O_TRUNC - with concurrent part processing, parts may complete
-    // out of order, so we must not truncate data written by other parts
-#ifdef BURST_PROFILE
-    PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
-        state->current_file->fd = open(state->current_file->filename,
-                                       O_WRONLY | O_CREAT, 0644);
-    });
-    PROFILE_COUNT(g_profile_stats.inode_count);
-#else
-    state->current_file->fd = open(state->current_file->filename,
-                                   O_WRONLY | O_CREAT, 0644);
-#endif
-    if (state->current_file->fd < 0) {
-        snprintf(state->error_message, sizeof(state->error_message),
-                 "Failed to open %s: %s", state->current_file->filename, strerror(errno));
-        free(state->current_file->filename);
-        free(state->current_file);
-        state->current_file = NULL;
-        state->state = STATE_ERROR;
-        state->error_code = STREAM_PROC_ERR_IO;
-        return STREAM_PROC_ERR_IO;
+    // Regular file. Never use O_TRUNC: parts may complete out of order, so another part may
+    // already have written to a file that spans parts.
+    int fd;
+    if (f->defer_metadata) {
+        // Mode is set once all parts are written; until then every part must be able to reopen it.
+        f->create_mode = 0644;
+        PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
+            fd = open(f->filename, O_WRONLY | O_CREAT | O_CLOEXEC, f->create_mode);
+        });
+    } else {
+        // Only this part writes the file, so create it with its final mode. O_EXCL tells us
+        // whether it is new: then it is empty, and owned by us with exactly that mode.
+        f->create_mode = f->has_unix_mode ? want : 0644;
+        PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
+            fd = open(f->filename, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, f->create_mode);
+            f->created = (fd >= 0);
+            if (fd < 0 && errno == EEXIST) {
+                fd = open(f->filename, O_WRONLY | O_CREAT | O_CLOEXEC, f->create_mode);
+            }
+        });
     }
+    PROFILE_COUNT(g_profile_stats.inode_count);
+    if (fd < 0) {
+        return fail_open(state, STREAM_PROC_ERR_IO, f->filename, "Failed to open");
+    }
+    f->fd = fd;
 
     return STREAM_PROC_SUCCESS;
 }
 
 static int close_output_file(struct part_processor_state *state)
 {
-    if (state->current_file == NULL) {
+    struct file_context *f = state->current_file;
+    if (f == NULL) {
         return STREAM_PROC_SUCCESS;
     }
 
     // Handle symlinks: create symlink from buffered target path
-    if (state->current_file->is_symlink && state->current_file->symlink_buffer != NULL) {
-        // Null-terminate the target path
-        state->current_file->symlink_buffer[state->current_file->symlink_bytes_read] = '\0';
+    if (f->is_symlink && f->symlink_buffer != NULL) {
+        f->symlink_buffer[f->symlink_bytes_read] = '\0';
+        const char *target = (const char *)f->symlink_buffer;
 
-        // Remove existing symlink/file if it exists
-        unlink(state->current_file->filename);
-
-        // Create symlink
-#ifdef BURST_PROFILE
         int symlink_result;
         PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
-            symlink_result = symlink((char *)state->current_file->symlink_buffer, state->current_file->filename);
+            symlink_result = symlink(target, f->filename);
+            // Replace an existing entry only when there is one, to save an unlink per symlink
+            if (symlink_result != 0 && errno == EEXIST) {
+                unlink(f->filename);
+                symlink_result = symlink(target, f->filename);
+            }
         });
         PROFILE_COUNT(g_profile_stats.inode_count);
         if (symlink_result != 0) {
-#else
-        if (symlink((char *)state->current_file->symlink_buffer, state->current_file->filename) != 0) {
-#endif
             // Log but don't fail (symlink may already exist from another part)
             fprintf(stderr, "Warning: failed to create symlink %s -> %s: %s\n",
-                    state->current_file->filename,
-                    (char *)state->current_file->symlink_buffer,
-                    strerror(errno));
+                    f->filename, target, strerror(errno));
         }
+        f->created = (symlink_result == 0);
 
-        // Apply ownership to symlink if running as root (using lchown, not fchown)
-        if (state->current_file->has_unix_extra) {
-            if (geteuid() == 0) {
-#ifdef BURST_PROFILE
-                PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
-                    (void)lchown(state->current_file->filename, state->current_file->uid, state->current_file->gid);
-                });
-                PROFILE_COUNT(g_profile_stats.inode_count);
-#else
-                if (lchown(state->current_file->filename, state->current_file->uid, state->current_file->gid) != 0) {
-                    fprintf(stderr, "Warning: failed to set ownership on symlink %s: %s\n",
-                            state->current_file->filename, strerror(errno));
-                }
-#endif
+        PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
+            restore_owner_and_mode(&state->identity, f, -1);
+            if (!f->defer_metadata) {
+                apply_xattrs_and_mtime(f->meta, -1, f->filename);
             }
-        }
-
-        // Free symlink buffer
-        free(state->current_file->symlink_buffer);
-        state->current_file->symlink_buffer = NULL;
-
-        free(state->current_file->filename);
-        free(state->current_file);
-        state->current_file = NULL;
-
-        return STREAM_PROC_SUCCESS;
-    }
-
-    if (state->current_file->fd >= 0) {
-#ifdef BURST_PROFILE
+        });
+    } else if (f->fd >= 0) {
         // Time the entire file finalization block as a single measurement
-        uint64_t finalize_start = burst_profile_get_time_ns();
-#endif
-
-        // Truncate file to expected final size (from central directory).
-        // This handles pre-existing files that may be larger than expected,
-        // and is safe with concurrent parts since all parts truncate to the
-        // same final size (multiple truncates to same size are idempotent).
-        if (ftruncate(state->current_file->fd, (off_t)state->current_file->expected_total_size) != 0) {
-            // Log but don't fail
-            fprintf(stderr, "Warning: failed to truncate %s: %s\n",
-                    state->current_file->filename, strerror(errno));
-        }
-
-        // Ownership first: chown clears setuid/setgid and file capabilities on non-directories.
-        if (state->current_file->has_unix_extra) {
-            if (geteuid() == 0) {
-                if (fchown(state->current_file->fd, state->current_file->uid, state->current_file->gid) != 0) {
-                    // Log error when running as root (shouldn't fail)
-                    fprintf(stderr, "Warning: failed to set ownership on %s: %s\n",
-                            state->current_file->filename, strerror(errno));
+        PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
+            // A file another part may write to is truncated, chowned and chmodded once, in
+            // apply_deferred_metadata. Otherwise a file we created is empty before our writes,
+            // so it needs truncating only if the writes fell short of its size.
+            if (!f->defer_metadata) {
+                if (!f->created || f->uncompressed_offset != f->expected_total_size) {
+                    if (ftruncate(f->fd, (off_t)f->expected_total_size) != 0) {
+                        fprintf(stderr, "Warning: failed to truncate %s: %s\n",
+                                f->filename, strerror(errno));
+                    }
                 }
+                restore_owner_and_mode(&state->identity, f, f->fd);
+                apply_xattrs_and_mtime(f->meta, f->fd, f->filename);
             }
-            // Silently skip chown when not running as root
-        }
-
-        // Apply Unix permissions if available
-        if (state->current_file->has_unix_mode) {
-            // Extract permission bits only (lower 12 bits: rwx + setuid/setgid/sticky)
-            mode_t mode = state->current_file->unix_mode & 07777;
-            if (fchmod(state->current_file->fd, mode) != 0) {
-                // Log but don't fail
-                fprintf(stderr, "Warning: failed to set permissions on %s: %s\n",
-                        state->current_file->filename, strerror(errno));
-            }
-        }
-
-        close(state->current_file->fd);
-        state->current_file->fd = -1;
-
-#ifdef BURST_PROFILE
-        uint64_t finalize_elapsed = burst_profile_get_time_ns() - finalize_start;
-        PROFILE_ADD(g_profile_stats.inode_time_ns, finalize_elapsed);
+            close(f->fd);
+            f->fd = -1;
+        });
         PROFILE_COUNT(g_profile_stats.inode_count);  // Count as one "finalize" operation
-#endif
     }
 
-    // Free any allocated symlink buffer (in case of error cleanup)
-    free(state->current_file->symlink_buffer);
-
-    free(state->current_file->filename);
-    free(state->current_file);
+    free(f->symlink_buffer);
+    free(f->filename);
+    free(f);
     state->current_file = NULL;
 
     return STREAM_PROC_SUCCESS;
 }
 
-// Ensure all directories in the path exist
-static int ensure_directory_exists(const char *path)
+// Like mkdir -p, but tries the deepest directory first: when only that one is missing, or none,
+// it takes one mkdir instead of one per path component.
+static int make_dirs(char *dir)
 {
-    // Make a copy since we'll modify it
-    char *path_copy = strdup(path);
-    if (path_copy == NULL) {
-        return -1;
+    if (mkdir(dir, 0755) == 0 || errno == EEXIST) {
+        return 0;
     }
-
-    // Get directory portion
-    char *dir = dirname(path_copy);
-
-    // Build path component by component
-    char *p = dir;
-    while (*p == '/') p++;  // Skip leading slashes
-
-    while (*p) {
-        // Find next slash
-        char *slash = strchr(p, '/');
-        if (slash) {
+    if (errno == ENOENT) {
+        char *slash = strrchr(dir, '/');
+        if (slash != NULL && slash != dir) {
             *slash = '\0';
-        }
-
-        // Try to create directory
-#ifdef BURST_PROFILE
-        int mkdir_result;
-        PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
-            mkdir_result = mkdir(dir, 0755);
-        });
-        PROFILE_COUNT(g_profile_stats.inode_count);
-        if (mkdir_result != 0 && errno != EEXIST) {
-#else
-        if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
-#endif
-            // Check if it exists as a directory
-            struct stat st;
-            if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
-                free(path_copy);
-                return -1;
+            int rc = make_dirs(dir);
+            *slash = '/';
+            if (rc == 0 && (mkdir(dir, 0755) == 0 || errno == EEXIST)) {
+                return 0;
             }
         }
+    }
+    // mkdir can fail with another error, such as EROFS or EACCES, on a directory that exists
+    struct stat st;
+    return (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) ? 0 : -1;
+}
 
-        if (slash) {
-            *slash = '/';
-            p = slash + 1;
-        } else {
-            break;
-        }
+// Records dir (dir_len bytes, no trailing slash) as existing.
+static void remember_directory(struct part_processor_state *state, const char *dir, size_t dir_len)
+{
+    char *copy = malloc(dir_len + 1);
+    if (copy == NULL) {
+        return;  // Only a cache
+    }
+    memcpy(copy, dir, dir_len);
+    copy[dir_len] = '\0';
+    free(state->last_directory);
+    state->last_directory = copy;
+}
+
+// Ensure the directory holding path exists. Entries of one directory are usually adjacent in an
+// archive, so the last directory ensured is remembered and costs no syscall the next time.
+static int ensure_directory_exists(struct part_processor_state *state, const char *path)
+{
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') {
+        len--;  // A directory entry's own trailing slash
+    }
+    size_t parent_len = len;
+    while (parent_len > 0 && path[parent_len - 1] != '/') {
+        parent_len--;
+    }
+    while (parent_len > 1 && path[parent_len - 1] == '/') {
+        parent_len--;
+    }
+    if (parent_len == 0) {
+        return 0;
+    }
+    if (state->last_directory != NULL && strlen(state->last_directory) == parent_len &&
+        memcmp(state->last_directory, path, parent_len) == 0) {
+        return 0;
     }
 
-    free(path_copy);
-    return 0;
+    char *parent = malloc(parent_len + 1);
+    if (parent == NULL) {
+        return -1;
+    }
+    memcpy(parent, path, parent_len);
+    parent[parent_len] = '\0';
+    int rc;
+    PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
+        rc = make_dirs(parent);
+    });
+    PROFILE_COUNT(g_profile_stats.inode_count);
+    if (rc == 0) {
+        free(state->last_directory);
+        state->last_directory = parent;
+    } else {
+        free(parent);
+    }
+    return rc;
 }

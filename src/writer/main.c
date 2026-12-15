@@ -240,17 +240,22 @@ static void print_usage(const char *program_name) {
     printf("  -o, --output FILE     Output archive file (required)\n");
     printf("  -l, --level LEVEL     Zstandard compression level (-15 to 22, default: 3)\n");
     printf("                        Use 0 for uncompressed STORE method\n");
+    printf("  --ntfs-times          Also record times in NTFS (0x000A) extra fields: 100 ns\n");
+    printf("                        resolution and no 2038 limit, 36 more bytes per entry\n");
     printf("  -h, --help            Show this help message\n");
 }
 
 int main(int argc, char **argv) {
     const char *output_path = NULL;
     int compression_level = 3;
+    bool ntfs_times = false;
+    enum { OPT_NTFS_TIMES = 256 };
 
     // Parse command-line options
     static struct option long_options[] = {
         {"output", required_argument, 0, 'o'},
         {"level", required_argument, 0, 'l'},
+        {"ntfs-times", no_argument, 0, OPT_NTFS_TIMES},
         {"help", no_argument, 0, 'h'},
         {0, 0, 0, 0}
     };
@@ -267,6 +272,9 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "Error: Compression level must be between -15 and 22\n");
                     return 1;
                 }
+                break;
+            case OPT_NTFS_TIMES:
+                ntfs_times = true;
                 break;
             case 'h':
                 print_usage(argv[0]);
@@ -401,6 +409,7 @@ int main(int argc, char **argv) {
         file_list_destroy(files);
         return 1;
     }
+    writer->ntfs_timestamps = ntfs_times;
 
     // Add each file from the list
     int num_added = 0;

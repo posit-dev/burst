@@ -16,6 +16,7 @@
  * When compiled with -DBURST_PROFILE, this module tracks timing for:
  * - Inode management syscalls (open, mkdir, chmod, chown, truncate, symlink, close)
  * - Write operations (BTRFS_IOC_ENCODED_WRITE ioctl and pwrite fallback)
+ * - Metadata of directories and part-spanning files, applied after all parts finish
  * - S3 network time (excluding processing time in callbacks)
  *
  * All counters use C11 atomics for thread-safe accumulation from concurrent
@@ -42,6 +43,10 @@ struct burst_profile_stats {
     atomic_uint_fast64_t write_unencoded_count;    // Number of pwrite calls
     atomic_uint_fast64_t write_unencoded_time_ns;  // Time in unencoded writes
     atomic_uint_fast64_t write_unencoded_bytes;    // Bytes written via pwrite
+
+    // Metadata applied after all parts finish, on one thread (wall time, not summed over threads)
+    atomic_uint_fast64_t deferred_metadata_count;    // Entries finished
+    atomic_uint_fast64_t deferred_metadata_time_ns;  // Time in apply_deferred_metadata
 
     // S3 network time (excludes processing time in callbacks)
     atomic_uint_fast64_t s3_requests;       // Number of S3 requests

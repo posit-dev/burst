@@ -125,8 +125,8 @@ void test_writer_buffer_overflow(void) {
     fclose(tmp);
 }
 
-// Returns whether the archive's central directory holds an extended timestamp (0x5455) field.
-static bool archive_has_timestamp_field(FILE *f) {
+// Returns whether the archive's central directory holds an extra field with this ID.
+static bool archive_has_extra_field(FILE *f, uint16_t field_id) {
     long size = ftell(f);
     TEST_ASSERT_GREATER_THAN(0, size);
     uint8_t *buf = malloc((size_t)size);
@@ -149,7 +149,7 @@ static bool archive_has_timestamp_field(FILE *f) {
             uint16_t id, len;
             memcpy(&id, extra + pos, 2);
             memcpy(&len, extra + pos + 2, 2);
-            found |= id == 0x5455;
+            found |= id == field_id;
             pos += 4 + len;
         }
     }
@@ -157,11 +157,12 @@ static bool archive_has_timestamp_field(FILE *f) {
     return found;
 }
 
-static FILE *write_one_directory(bool set_attrs) {
+static FILE *write_one_directory(bool set_attrs, bool ntfs_timestamps) {
     FILE *tmp = tmpfile();
     TEST_ASSERT_NOT_NULL(tmp);
     struct burst_writer *writer = burst_writer_create(tmp, 3);
     TEST_ASSERT_NOT_NULL(writer);
+    writer->ntfs_timestamps = ntfs_timestamps;
     const char *name = "dir/";
     uint8_t lfh_buf[sizeof(struct zip_local_header) + 4];
     struct zip_local_header *lfh = (struct zip_local_header *)lfh_buf;
@@ -172,7 +173,10 @@ static FILE *write_one_directory(bool set_attrs) {
     memcpy(lfh_buf + sizeof(*lfh), name, 4);
     TEST_ASSERT_EQUAL(0, burst_writer_add_directory(writer, lfh, sizeof(lfh_buf), 040755, 0, 0));
     if (set_attrs) {
-        burst_writer_set_entry_attrs(writer, "/", 1700000000);
+        struct stat st;
+        memset(&st, 0, sizeof(st));
+        st.st_mtim.tv_sec = 1700000000;
+        burst_writer_set_entry_attrs(writer, "/", &st);
     }
     TEST_ASSERT_EQUAL(0, burst_writer_finalize(writer));
     burst_writer_destroy(writer);
@@ -181,13 +185,39 @@ static FILE *write_one_directory(bool set_attrs) {
 
 // An entry with no recorded mtime gets no timestamp field, so restores don't set it to 1970.
 void test_timestamp_field_only_with_recorded_mtime(void) {
-    FILE *without = write_one_directory(false);
-    TEST_ASSERT_FALSE(archive_has_timestamp_field(without));
+    FILE *without = write_one_directory(false, false);
+    TEST_ASSERT_FALSE(archive_has_extra_field(without, 0x5455));
     fclose(without);
 
-    FILE *with = write_one_directory(true);
-    TEST_ASSERT_TRUE(archive_has_timestamp_field(with));
+    FILE *with = write_one_directory(true, false);
+    TEST_ASSERT_TRUE(archive_has_extra_field(with, 0x5455));
+    TEST_ASSERT_FALSE(archive_has_extra_field(with, 0x000A));  // NTFS times are opt-in
     fclose(with);
+}
+
+void test_ntfs_field_when_enabled(void) {
+    FILE *with = write_one_directory(true, true);
+    TEST_ASSERT_TRUE(archive_has_extra_field(with, 0x5455));
+    TEST_ASSERT_TRUE(archive_has_extra_field(with, 0x000A));
+    fclose(with);
+}
+
+void test_build_ntfs_extra_field(void) {
+    uint8_t buf[ZIP_EXTRA_NTFS_SIZE];
+    struct timespec mtime = { .tv_sec = 0, .tv_nsec = 123456789 };   // 1970-01-01
+    struct timespec atime = { .tv_sec = -1, .tv_nsec = 0 };
+    TEST_ASSERT_EQUAL(0, build_ntfs_extra_field(buf, sizeof(buf) - 1, &mtime, &atime));
+    TEST_ASSERT_EQUAL(ZIP_EXTRA_NTFS_SIZE, build_ntfs_extra_field(buf, sizeof(buf), &mtime, &atime));
+
+    static const uint8_t header[12] = { 0x0A, 0x00, 32, 0, 0, 0, 0, 0, 1, 0, 24, 0 };
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(header, buf, sizeof(header));
+    uint64_t m, a, c;
+    memcpy(&m, buf + 12, 8);
+    memcpy(&a, buf + 20, 8);
+    memcpy(&c, buf + 28, 8);
+    TEST_ASSERT_EQUAL_UINT64(116444736000000000ULL + 1234567ULL, m);  // 100 ns units since 1601
+    TEST_ASSERT_EQUAL_UINT64(116444736000000000ULL - 10000000ULL, a);
+    TEST_ASSERT_EQUAL_UINT64(m, c);
 }
 
 int main(void) {
@@ -203,5 +233,7 @@ int main(void) {
     RUN_TEST(test_writer_buffer_overflow);
 
     RUN_TEST(test_timestamp_field_only_with_recorded_mtime);
+    RUN_TEST(test_ntfs_field_when_enabled);
+    RUN_TEST(test_build_ntfs_extra_field);
     return UNITY_END();
 }

@@ -69,6 +69,9 @@ void burst_profile_print_stats(void) {
     uint64_t unencoded_time = atomic_load(&g_profile_stats.write_unencoded_time_ns);
     uint64_t unencoded_bytes = atomic_load(&g_profile_stats.write_unencoded_bytes);
 
+    uint64_t deferred_count = atomic_load(&g_profile_stats.deferred_metadata_count);
+    uint64_t deferred_time = atomic_load(&g_profile_stats.deferred_metadata_time_ns);
+
     uint64_t s3_requests = atomic_load(&g_profile_stats.s3_requests);
     uint64_t s3_time = atomic_load(&g_profile_stats.s3_time_ns);
     uint64_t s3_bytes = atomic_load(&g_profile_stats.s3_bytes);
@@ -78,6 +81,7 @@ void burst_profile_print_stats(void) {
     double encoded_pct = total_duration_ns > 0 ? 100.0 * encoded_time / total_duration_ns : 0.0;
     double unencoded_pct = total_duration_ns > 0 ? 100.0 * unencoded_time / total_duration_ns : 0.0;
     double s3_pct = total_duration_ns > 0 ? 100.0 * s3_time / total_duration_ns : 0.0;
+    double deferred_pct = total_duration_ns > 0 ? 100.0 * deferred_time / total_duration_ns : 0.0;
 
     // Format byte counts
     char encoded_bytes_str[32], unencoded_bytes_str[32], s3_bytes_str[32];
@@ -112,6 +116,10 @@ void burst_profile_print_stats(void) {
         printf("    Throughput: %.1f MB/s\n", calc_throughput_mbps(unencoded_bytes, unencoded_time));
     }
 
+    printf("\nDeferred Metadata (after all parts, one thread):\n");
+    printf("  Entries: %lu, %.3fs (%.1f%%)\n",
+           (unsigned long)deferred_count, ns_to_seconds(deferred_time), deferred_pct);
+
     printf("\nS3 Network:\n");
     printf("  Requests: %lu, %s, %.3fs (%.1f%%)\n",
            (unsigned long)s3_requests, s3_bytes_str,
@@ -121,7 +129,7 @@ void burst_profile_print_stats(void) {
     }
 
     // Show accounted vs unaccounted time
-    uint64_t accounted_time = inode_time + encoded_time + unencoded_time + s3_time;
+    uint64_t accounted_time = inode_time + encoded_time + unencoded_time + deferred_time + s3_time;
     double accounted_pct = total_duration_ns > 0 ? 100.0 * accounted_time / total_duration_ns : 0.0;
     printf("\nTime Accounting:\n");
     printf("  Accounted: %.3fs (%.1f%%)\n", ns_to_seconds(accounted_time), accounted_pct);
@@ -159,6 +167,9 @@ int burst_profile_write_json(const char *output_path) {
     uint64_t unencoded_time = atomic_load(&g_profile_stats.write_unencoded_time_ns);
     uint64_t unencoded_bytes = atomic_load(&g_profile_stats.write_unencoded_bytes);
 
+    uint64_t deferred_count = atomic_load(&g_profile_stats.deferred_metadata_count);
+    uint64_t deferred_time = atomic_load(&g_profile_stats.deferred_metadata_time_ns);
+
     uint64_t s3_requests = atomic_load(&g_profile_stats.s3_requests);
     uint64_t s3_time = atomic_load(&g_profile_stats.s3_time_ns);
     uint64_t s3_bytes = atomic_load(&g_profile_stats.s3_bytes);
@@ -183,6 +194,11 @@ int burst_profile_write_json(const char *output_path) {
     fprintf(f, "      \"bytes\": %lu,\n", (unsigned long)unencoded_bytes);
     fprintf(f, "      \"time_seconds\": %.6f\n", ns_to_seconds(unencoded_time));
     fprintf(f, "    }\n");
+    fprintf(f, "  },\n");
+
+    fprintf(f, "  \"deferred_metadata\": {\n");
+    fprintf(f, "    \"count\": %lu,\n", (unsigned long)deferred_count);
+    fprintf(f, "    \"time_seconds\": %.6f\n", ns_to_seconds(deferred_time));
     fprintf(f, "  },\n");
 
     fprintf(f, "  \"s3_network\": {\n");

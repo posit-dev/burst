@@ -105,9 +105,10 @@ int write_central_directory(struct burst_writer *writer) {
         struct zip_central_header header;
         memset(&header, 0, sizeof(header));
 
-        // Build extra fields for central directory: Unix (15) + timestamp (9) + ZIP64 (up to 28)
-        // + extended attributes (variable)
-        size_t extra_field_cap = 64 + entry->xattr_field_len;
+        // Build extra fields for central directory: Unix (15) + timestamp (9) + NTFS (36)
+        // + ZIP64 (up to 28) + extended attributes (variable)
+        size_t extra_field_cap = 15 + ZIP_EXTRA_TIMESTAMP_SIZE + ZIP_EXTRA_NTFS_SIZE + 28 +
+                                 entry->xattr_field_len;
         uint8_t *extra_field = malloc(extra_field_cap);
         if (!extra_field) {
             return -1;
@@ -119,7 +120,12 @@ int write_central_directory(struct burst_writer *writer) {
         if (entry->has_mtime) {
             extra_field_len += build_timestamp_extra_field(extra_field + extra_field_len,
                                                            extra_field_cap - extra_field_len,
-                                                           entry->mtime);
+                                                           (int64_t)entry->mtime.tv_sec);
+        }
+        if (entry->has_ntfs_times) {
+            extra_field_len += build_ntfs_extra_field(extra_field + extra_field_len,
+                                                      extra_field_cap - extra_field_len,
+                                                      &entry->mtime, &entry->atime);
         }
 
         // Determine if ZIP64 extra field is needed for this entry
@@ -492,4 +498,42 @@ size_t build_timestamp_extra_field(uint8_t *buffer, size_t buffer_size, int64_t 
     buffer[7] = (m >> 16) & 0xFF;
     buffer[8] = (m >> 24) & 0xFF;
     return ZIP_EXTRA_TIMESTAMP_SIZE;
+}
+
+// Windows FILETIME: 100 ns intervals since 1601-01-01 UTC. Times before 1601 become 0.
+static uint64_t filetime_from_timespec(const struct timespec *ts) {
+    const int64_t seconds_1601_to_1970 = 11644473600LL;
+    int64_t seconds = (int64_t)ts->tv_sec + seconds_1601_to_1970;
+    if (seconds < 0) {
+        return 0;
+    }
+    return (uint64_t)seconds * 10000000ULL + (uint64_t)ts->tv_nsec / 100;
+}
+
+static void put_le64(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) {
+        p[i] = (uint8_t)(v >> (8 * i));
+    }
+}
+
+size_t build_ntfs_extra_field(uint8_t *buffer, size_t buffer_size,
+                              const struct timespec *mtime, const struct timespec *atime) {
+    // PKWARE APPNOTE 4.5.5:
+    //   Header ID (2) | TSize (2) = 32 | Reserved (4) | Tag (2) = 1 | Size (2) = 24 |
+    //   Mtime (8) | Atime (8) | Ctime (8)
+    // Ctime is the creation time, which stat does not give; mtime stands in for it.
+    if (buffer_size < ZIP_EXTRA_NTFS_SIZE) {
+        return 0;
+    }
+    memset(buffer, 0, ZIP_EXTRA_NTFS_SIZE);
+    buffer[0] = ZIP_EXTRA_NTFS_ID & 0xFF;
+    buffer[1] = (ZIP_EXTRA_NTFS_ID >> 8) & 0xFF;
+    buffer[2] = 32;
+    buffer[8] = 1;
+    buffer[10] = 24;
+    uint64_t m = filetime_from_timespec(mtime);
+    put_le64(buffer + 12, m);
+    put_le64(buffer + 20, filetime_from_timespec(atime));
+    put_le64(buffer + 28, m);
+    return ZIP_EXTRA_NTFS_SIZE;
 }

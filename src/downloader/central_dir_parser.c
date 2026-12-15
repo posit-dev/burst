@@ -4,9 +4,6 @@
 #include <string.h>
 #include <stdio.h>
 #include <sys/stat.h>
-#include <sys/xattr.h>
-#include <fcntl.h>
-#include <errno.h>
 
 // ZIP64 signatures and constants
 #define ZIP64_EOCD_LOCATOR_SIG 0x07064b50
@@ -25,6 +22,7 @@ static bool parse_attr_extra_fields(const uint8_t *extra_field, uint16_t extra_l
                                     struct file_metadata *meta) {
     const uint8_t *ptr = extra_field;
     const uint8_t *end = extra_field + extra_len;
+    bool mtime_from_ntfs = false;
 
     while (ptr + 4 <= end) {
         uint16_t header_id;
@@ -36,11 +34,25 @@ static bool parse_attr_extra_fields(const uint8_t *extra_field, uint16_t extra_l
             return true;
         }
 
-        if (header_id == ZIP_EXTRA_TIMESTAMP_ID && data_size >= 5 && (ptr[0] & 0x01)) {
+        if (header_id == ZIP_EXTRA_TIMESTAMP_ID && data_size >= 5 && (ptr[0] & 0x01) &&
+            !mtime_from_ntfs) {
             uint32_t m = (uint32_t)ptr[1] | ((uint32_t)ptr[2] << 8) |
                          ((uint32_t)ptr[3] << 16) | ((uint32_t)ptr[4] << 24);
             meta->mtime = (int32_t)m;
+            meta->mtime_nsec = 0;
             meta->has_mtime = true;
+        } else if (header_id == ZIP_EXTRA_NTFS_ID && data_size >= 32 &&
+                   ptr[4] == 1 && ptr[5] == 0 && ptr[6] >= 24 && ptr[7] == 0) {
+            // Reserved (4) | Tag 1 (2) | Size (2) | Mtime (8, 100 ns since 1601) | ...
+            // More precise than 0x5455, and not limited to 1901-2038, so it wins.
+            uint64_t ft = 0;
+            for (int b = 7; b >= 0; b--) {
+                ft = (ft << 8) | ptr[8 + b];
+            }
+            meta->mtime = (int64_t)(ft / 10000000ULL) - 11644473600LL;
+            meta->mtime_nsec = (uint32_t)(ft % 10000000ULL) * 100;
+            meta->has_mtime = true;
+            mtime_from_ntfs = true;
         } else if (header_id == ZIP_EXTRA_BURST_XATTR_ID && data_size >= 1 && ptr[0] == 1 &&
                    meta->xattrs == NULL) {
             meta->xattrs = malloc(data_size - 1u + 1u);
@@ -618,6 +630,13 @@ static int build_part_map(
         }
     }
 
+    // Only the last entry starting in a part can extend past the part's end.
+    for (size_t i = 0; i < num_parts; i++) {
+        if (parts[i].num_entries > 0) {
+            files[parts[i].entries[parts[i].num_entries - 1].file_index].may_span_parts = true;
+        }
+    }
+
     // Determine continuing_file for each part
     // A file continues into part N if its data extends beyond the part boundary
     for (size_t part_idx = 1; part_idx < num_parts; part_idx++) {
@@ -904,6 +923,16 @@ int central_dir_parse_from_cd_buffer(const uint8_t *cd_buffer, size_t cd_buffer_
         return rc;
     }
 
+    for (size_t i = 0; i < result->num_files; i++) {
+        const struct file_metadata *f = &result->files[i];
+        size_t len = strlen(f->filename);
+        bool is_dir = (len > 0 && f->filename[len - 1] == '/') ||
+                      (f->has_unix_mode && S_ISDIR(f->unix_mode));
+        if (is_dir && f->has_unix_mode && (f->unix_mode & S_ISGID)) {
+            result->may_have_setgid_dirs = true;
+        }
+    }
+
     // Build part mapping
     rc = build_part_map(result->files, result->num_files, archive_size, part_size,
                         &result->parts, &result->num_parts);
@@ -1002,6 +1031,8 @@ int central_dir_parse_partial(const uint8_t *buffer, size_t buffer_size,
 
     // Update the central_dir_offset to reflect the actual CD start (not where we started parsing)
     result->central_dir_offset = central_dir_offset;
+    // Directories before the first parsed entry are unknown and may be setgid.
+    result->may_have_setgid_dirs = true;
     // Note: central_dir_size remains as returned by parse (only the portion we parsed)
 
     result->error_code = CENTRAL_DIR_PARSE_SUCCESS;
@@ -1031,57 +1062,4 @@ void central_dir_parse_result_free(struct central_dir_parse_result *result) {
 
     // Zero out structure
     memset(result, 0, sizeof(*result));
-}
-
-void apply_deferred_metadata(const struct central_dir_parse_result *result, const char *output_dir) {
-    if (!result || !output_dir) {
-        return;
-    }
-    size_t dir_len = strlen(output_dir);
-    for (size_t i = 0; i < result->num_files; i++) {
-        const struct file_metadata *meta = &result->files[i];
-        if (!meta->has_mtime && meta->xattrs_len == 0) {
-            continue;
-        }
-        size_t path_len = dir_len + 1 + strlen(meta->filename) + 1;
-        char *path = malloc(path_len);
-        if (!path) {
-            fprintf(stderr, "Warning: out of memory applying metadata\n");
-            return;
-        }
-        snprintf(path, path_len, "%s/%s", output_dir, meta->filename);
-
-        // name_len (1) | name | value_len (2, LE) | value, repeated
-        const uint8_t *p = meta->xattrs;
-        const uint8_t *end = meta->xattrs ? meta->xattrs + meta->xattrs_len : NULL;
-        char name[256];
-        while (p && p + 1 <= end) {
-            size_t name_len = p[0];
-            if (p + 1 + name_len + 2 > end) {
-                break;
-            }
-            memcpy(name, p + 1, name_len);
-            name[name_len] = '\0';
-            size_t value_len = (size_t)p[1 + name_len] | ((size_t)p[2 + name_len] << 8);
-            const uint8_t *value = p + 3 + name_len;
-            if (value + value_len > end) {
-                break;
-            }
-            if (lsetxattr(path, name, value, value_len, 0) != 0) {
-                fprintf(stderr, "Warning: failed to set xattr %s on %s: %s\n", name, path, strerror(errno));
-            }
-            p = value + value_len;
-        }
-
-        if (meta->has_mtime) {
-            struct timespec times[2] = {
-                { .tv_sec = (time_t)meta->mtime, .tv_nsec = 0 },
-                { .tv_sec = (time_t)meta->mtime, .tv_nsec = 0 },
-            };
-            if (utimensat(AT_FDCWD, path, times, AT_SYMLINK_NOFOLLOW) != 0) {
-                fprintf(stderr, "Warning: failed to set mtime on %s: %s\n", path, strerror(errno));
-            }
-        }
-        free(path);
-    }
 }
