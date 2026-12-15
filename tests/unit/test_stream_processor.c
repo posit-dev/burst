@@ -1548,6 +1548,20 @@ void test_directory_mtime_deferred(void) {
     free_test_cd_result(cd);
 }
 
+// Missing parent directories are created, however deep.
+void test_nested_parent_directories_created(void) {
+    struct central_dir_parse_result *cd = create_test_cd_result("a/b/c/deep.txt", 0, 0, 100);
+    extract_one_file(cd, "a/b/c/deep.txt");
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/a/b/c/deep.txt", test_output_dir);
+    struct stat st;
+    TEST_ASSERT_EQUAL(0, stat(path, &st));
+    TEST_ASSERT_TRUE(S_ISREG(st.st_mode));
+
+    free_test_cd_result(cd);
+}
+
 int main(void) {
     UNITY_BEGIN();
 
@@ -1603,6 +1617,7 @@ int main(void) {
     RUN_TEST(test_metadata_applied_at_close);
     RUN_TEST(test_metadata_deferred_for_file_that_may_span);
     RUN_TEST(test_directory_mtime_deferred);
+    RUN_TEST(test_nested_parent_directories_created);
 
     return UNITY_END();
 }

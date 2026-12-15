@@ -139,6 +139,9 @@ struct part_processor_state {
     // Current file being processed
     struct file_context *current_file;
 
+    // Directory most recently made sure to exist, without trailing slash (allocated, or NULL)
+    char *last_directory;
+
     // Owner and mode a new inode gets, to skip chown/chmod calls that would change nothing
     struct restore_identity identity;
 

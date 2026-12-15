@@ -12,7 +12,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <libgen.h>
 #include <pthread.h>
 #include <sys/xattr.h>
 #include <time.h>
@@ -38,7 +37,8 @@ static int open_output_file(struct part_processor_state *state,
                             struct file_metadata *file_meta,
                             bool continuation);
 static int close_output_file(struct part_processor_state *state);
-static int ensure_directory_exists(const char *path);
+static int ensure_directory_exists(struct part_processor_state *state, const char *path);
+static void remember_directory(struct part_processor_state *state, const char *dir, size_t dir_len);
 
 
 struct part_processor_state *part_processor_create(
@@ -102,6 +102,7 @@ void part_processor_destroy(struct part_processor_state *state)
         free(state->current_file);
     }
 
+    free(state->last_directory);
     free(state->frame_buffer);
     free(state);
 }
@@ -933,7 +934,7 @@ static int open_output_file(struct part_processor_state *state,
     bool is_directory = (filename_len > 0 && file_meta->filename[filename_len - 1] == '/');
 
     // Ensure parent directory exists (handles archives with out-of-order directory entries)
-    if (ensure_directory_exists(f->filename) != 0) {
+    if (ensure_directory_exists(state, f->filename) != 0) {
         return fail_open(state, STREAM_PROC_ERR_IO, f->filename, "Failed to create parent directory for");
     }
 
@@ -973,6 +974,8 @@ static int open_output_file(struct part_processor_state *state,
             return fail_open(state, STREAM_PROC_ERR_IO, f->filename, "Failed to create directory");
         }
         f->created = (mkdir_result == 0);
+        // Its entries usually follow it
+        remember_directory(state, f->filename, strlen(f->filename) - 1);
 
         PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
             restore_owner_and_mode(&state->identity, f, -1);
@@ -1087,56 +1090,81 @@ static int close_output_file(struct part_processor_state *state)
     return STREAM_PROC_SUCCESS;
 }
 
-// Ensure all directories in the path exist
-static int ensure_directory_exists(const char *path)
+// Like mkdir -p, but tries the deepest directory first: when only that one is missing, or none,
+// it takes one mkdir instead of one per path component.
+static int make_dirs(char *dir)
 {
-    // Make a copy since we'll modify it
-    char *path_copy = strdup(path);
-    if (path_copy == NULL) {
-        return -1;
+    if (mkdir(dir, 0755) == 0 || errno == EEXIST) {
+        return 0;
     }
-
-    // Get directory portion
-    char *dir = dirname(path_copy);
-
-    // Build path component by component
-    char *p = dir;
-    while (*p == '/') p++;  // Skip leading slashes
-
-    while (*p) {
-        // Find next slash
-        char *slash = strchr(p, '/');
-        if (slash) {
+    if (errno == ENOENT) {
+        char *slash = strrchr(dir, '/');
+        if (slash != NULL && slash != dir) {
             *slash = '\0';
-        }
-
-        // Try to create directory
-#ifdef BURST_PROFILE
-        int mkdir_result;
-        PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
-            mkdir_result = mkdir(dir, 0755);
-        });
-        PROFILE_COUNT(g_profile_stats.inode_count);
-        if (mkdir_result != 0 && errno != EEXIST) {
-#else
-        if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
-#endif
-            // Check if it exists as a directory
-            struct stat st;
-            if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
-                free(path_copy);
-                return -1;
+            int rc = make_dirs(dir);
+            *slash = '/';
+            if (rc == 0 && (mkdir(dir, 0755) == 0 || errno == EEXIST)) {
+                return 0;
             }
         }
+    }
+    // mkdir can fail with another error, such as EROFS or EACCES, on a directory that exists
+    struct stat st;
+    return (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) ? 0 : -1;
+}
 
-        if (slash) {
-            *slash = '/';
-            p = slash + 1;
-        } else {
-            break;
-        }
+// Records dir (dir_len bytes, no trailing slash) as existing.
+static void remember_directory(struct part_processor_state *state, const char *dir, size_t dir_len)
+{
+    char *copy = malloc(dir_len + 1);
+    if (copy == NULL) {
+        return;  // Only a cache
+    }
+    memcpy(copy, dir, dir_len);
+    copy[dir_len] = '\0';
+    free(state->last_directory);
+    state->last_directory = copy;
+}
+
+// Ensure the directory holding path exists. Entries of one directory are usually adjacent in an
+// archive, so the last directory ensured is remembered and costs no syscall the next time.
+static int ensure_directory_exists(struct part_processor_state *state, const char *path)
+{
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') {
+        len--;  // A directory entry's own trailing slash
+    }
+    size_t parent_len = len;
+    while (parent_len > 0 && path[parent_len - 1] != '/') {
+        parent_len--;
+    }
+    while (parent_len > 1 && path[parent_len - 1] == '/') {
+        parent_len--;
+    }
+    if (parent_len == 0) {
+        return 0;
+    }
+    if (state->last_directory != NULL && strlen(state->last_directory) == parent_len &&
+        memcmp(state->last_directory, path, parent_len) == 0) {
+        return 0;
     }
 
-    free(path_copy);
-    return 0;
+    char *parent = malloc(parent_len + 1);
+    if (parent == NULL) {
+        return -1;
+    }
+    memcpy(parent, path, parent_len);
+    parent[parent_len] = '\0';
+    int rc;
+    PROFILE_TIME_BLOCK(g_profile_stats.inode_time_ns, {
+        rc = make_dirs(parent);
+    });
+    PROFILE_COUNT(g_profile_stats.inode_count);
+    if (rc == 0) {
+        free(state->last_directory);
+        state->last_directory = parent;
+    } else {
+        free(parent);
+    }
+    return rc;
 }
