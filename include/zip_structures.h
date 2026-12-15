@@ -39,9 +39,13 @@
 #define ZIP_EXTRA_ZIP64_ID 0x0001      // ZIP64 extended information extra field
 #define ZIP_EXTRA_TIMESTAMP_ID 0x5455  // Info-ZIP extended timestamp (mtime, Unix seconds)
 #define ZIP_EXTRA_BURST_XATTR_ID 0x4258  // BURST extended attributes, central directory only
+#define ZIP_EXTRA_NTFS_ID 0x000A       // PKWARE NTFS times (100 ns since 1601)
 
 // Extended timestamp extra field holding mtime only: header (4) + flags (1) + mtime (4)
 #define ZIP_EXTRA_TIMESTAMP_SIZE 9
+
+// NTFS extra field: header (4) + reserved (4) + tag (2) + size (2) + mtime, atime, ctime (8 each)
+#define ZIP_EXTRA_NTFS_SIZE 36
 
 // BURST EOCD comment format (8 bytes):
 // Bytes 0-3: Magic "BRST" (0x54535242 little-endian)
@@ -189,6 +193,11 @@ size_t build_unix_extra_field(uint8_t *buffer, size_t buffer_size, uint32_t uid,
 // Writes an Info-ZIP extended timestamp extra field (0x5455) holding mtime.
 // Returns ZIP_EXTRA_TIMESTAMP_SIZE, or 0 if the buffer is too small.
 size_t build_timestamp_extra_field(uint8_t *buffer, size_t buffer_size, int64_t mtime);
+
+// Writes a PKWARE NTFS extra field (0x000A) holding mtime, atime and, as creation time, mtime.
+// Returns ZIP_EXTRA_NTFS_SIZE, or 0 if the buffer is too small.
+size_t build_ntfs_extra_field(uint8_t *buffer, size_t buffer_size,
+                              const struct timespec *mtime, const struct timespec *atime);
 
 // Build ZIP64 extended information extra field (0x0001) for central directory
 // Returns the size of the extra field written, or 0 if ZIP64 not needed or error

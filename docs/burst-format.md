@@ -324,6 +324,7 @@ Extra fields in each central directory header, in this order:
 |----|------|----------|
 | `0x7875` | Info-ZIP Unix | Version 1, 4-byte uid, 4-byte gid |
 | `0x5455` | Info-ZIP extended timestamp | Flags `0x01`, then mtime as signed 32-bit Unix seconds |
+| `0x000A` | PKWARE NTFS times | Only with `burst-writer --ntfs-times`. Reserved (4), tag `1`, size `24`, then mtime, atime and mtime again as creation time, each a 64-bit count of 100 ns intervals since 1601 |
 | `0x0001` | ZIP64 | Only when a size or offset exceeds 32 bits |
 | `0x4258` | BURST extended attributes | Only when the entry has xattrs. Version byte `1`, then for each attribute: name length (1 byte), name, value length (2 bytes, LE), value |
 
