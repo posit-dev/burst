@@ -82,8 +82,9 @@ struct restore_identity {
     uid_t euid;
     gid_t egid;
     mode_t umask;
-    // A new inode is owned by euid:egid. False if a parent directory may be setgid
-    // (then a new inode takes the directory's group and setgid bit).
+    // A new inode is owned by euid:egid and has the mode it was created with, less the umask.
+    // False if a parent directory may be setgid (then a new inode takes the directory's group
+    // and setgid bit) or have a default ACL (then the ACL decides the new inode's mode).
     bool new_inode_owner_known;
 };
 

@@ -715,11 +715,14 @@ void restore_identity_init(struct restore_identity *id,
     id->umask = g_process_umask;
 
     // In a setgid directory a new inode takes the directory's group (and, for a directory,
-    // its setgid bit). Directories that existed before extraction are assumed not setgid,
-    // apart from output_dir.
+    // its setgid bit). In a directory with a default ACL, a new inode's mode comes from the
+    // ACL instead of the umask. Directories that existed before extraction are assumed to have
+    // neither, apart from output_dir. Archived ACLs are only set by apply_deferred_metadata,
+    // after every entry has been created.
     struct stat st;
     bool output_dir_setgid = stat(output_dir, &st) != 0 || (st.st_mode & S_ISGID);
-    id->new_inode_owner_known = !output_dir_setgid &&
+    bool output_dir_default_acl = getxattr(output_dir, "system.posix_acl_default", NULL, 0) > 0;
+    id->new_inode_owner_known = !output_dir_setgid && !output_dir_default_acl &&
                                 !(cd_result != NULL && cd_result->may_have_setgid_dirs);
 }
 

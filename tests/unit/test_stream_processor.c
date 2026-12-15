@@ -1562,6 +1562,32 @@ void test_nested_parent_directories_created(void) {
     free_test_cd_result(cd);
 }
 
+// A default ACL on the output directory decides new inodes' modes, so the mode must still be set.
+void test_mode_set_under_default_acl(void) {
+    // Default ACL user::rwx group::r-x other::--- (version 2; tag, perm, id per entry)
+    static const uint8_t acl[] = {
+        2, 0, 0, 0,
+        0x01, 0, 7, 0, 0xff, 0xff, 0xff, 0xff,
+        0x04, 0, 5, 0, 0xff, 0xff, 0xff, 0xff,
+        0x20, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+    };
+    if (setxattr(test_output_dir, "system.posix_acl_default", acl, sizeof(acl), 0) != 0) {
+        TEST_IGNORE_MESSAGE("Filesystem does not support default ACLs");
+    }
+    struct central_dir_parse_result *cd = create_test_cd_result("acl.txt", 0, 0, 100);
+    cd->files[0].unix_mode = 0100644;
+    cd->files[0].has_unix_mode = true;
+    extract_one_file(cd, "acl.txt");
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/acl.txt", test_output_dir);
+    struct stat st;
+    TEST_ASSERT_EQUAL(0, stat(path, &st));
+    TEST_ASSERT_EQUAL_HEX32(0644, st.st_mode & 07777);
+
+    free_test_cd_result(cd);
+}
+
 int main(void) {
     UNITY_BEGIN();
 
@@ -1618,6 +1644,7 @@ int main(void) {
     RUN_TEST(test_metadata_deferred_for_file_that_may_span);
     RUN_TEST(test_directory_mtime_deferred);
     RUN_TEST(test_nested_parent_directories_created);
+    RUN_TEST(test_mode_set_under_default_acl);
 
     return UNITY_END();
 }
