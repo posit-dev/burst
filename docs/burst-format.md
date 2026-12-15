@@ -330,9 +330,11 @@ Extra fields in each central directory header, in this order:
 The `0x4258` field appears only in the central directory. All extra fields of one header share
 the 16-bit extra field length, so the writer drops attributes that would exceed it, with a warning.
 
-The downloader applies mtimes and extended attributes after every part has been written:
-on Linux, any write to a file clears its `security.capability` xattr and moves its mtime, and a
-file spanning several parts can still be receiving data after the part that closes it finishes.
+On Linux, any write to a file clears its `security.capability` xattr and moves its mtime, and
+creating an entry moves its directory's mtime. So the downloader applies mtimes and extended
+attributes to a file when the part holding it closes it, except for the last file starting in
+each part, which may continue into later parts: those files, and all directories, get them after
+every part has been written.
 
 ### End of Central Directory
 

@@ -407,6 +407,47 @@ void test_part_map_multiple_files_same_part(void) {
     central_dir_parse_result_free(&result);
 }
 
+// Only the last entry starting in a part can continue into the next one.
+void test_may_span_parts_marks_last_entry_in_part(void) {
+    struct central_dir_parse_result result;
+    int rc = central_dir_parse(two_file_zip, sizeof(two_file_zip),
+                               sizeof(two_file_zip), BURST_BASE_PART_SIZE, &result);
+
+    TEST_ASSERT_EQUAL_INT(CENTRAL_DIR_PARSE_SUCCESS, rc);
+    TEST_ASSERT_FALSE(result.files[0].may_span_parts);  // a.txt, followed by b.txt
+    TEST_ASSERT_TRUE(result.files[1].may_span_parts);   // b.txt, last in part 0
+
+    central_dir_parse_result_free(&result);
+}
+
+// Sets the second entry of a copy of two_file_zip to a Unix directory "b.tx/" with the given mode.
+static void make_second_entry_unix_directory(uint8_t *buffer, uint32_t mode) {
+    memcpy(buffer, two_file_zip, sizeof(two_file_zip));
+    uint8_t *cdfh = buffer + 151;
+    cdfh[5] = 3;  // version made by: Unix
+    uint32_t external = (040000u | mode) << 16;
+    memcpy(cdfh + 38, &external, 4);
+    cdfh[46 + 4] = '/';
+}
+
+void test_setgid_directory_detected(void) {
+    uint8_t buffer[sizeof(two_file_zip)];
+    struct central_dir_parse_result result;
+
+    make_second_entry_unix_directory(buffer, 0755);
+    TEST_ASSERT_EQUAL_INT(CENTRAL_DIR_PARSE_SUCCESS,
+                          central_dir_parse(buffer, sizeof(buffer), sizeof(buffer), BURST_BASE_PART_SIZE, &result));
+    TEST_ASSERT_FALSE(result.may_have_setgid_dirs);
+    central_dir_parse_result_free(&result);
+
+    make_second_entry_unix_directory(buffer, 02775);
+    TEST_ASSERT_EQUAL_INT(CENTRAL_DIR_PARSE_SUCCESS,
+                          central_dir_parse(buffer, sizeof(buffer), sizeof(buffer), BURST_BASE_PART_SIZE, &result));
+    TEST_ASSERT_EQUAL_STRING("b.tx/", result.files[1].filename);
+    TEST_ASSERT_TRUE(result.may_have_setgid_dirs);
+    central_dir_parse_result_free(&result);
+}
+
 void test_entries_sorted_by_offset(void) {
     // Create a ZIP where central directory order differs from archive order
     // We'll swap the order of central directory headers
@@ -534,6 +575,7 @@ void test_continuing_file_detection(void) {
     TEST_ASSERT_EQUAL_size_t(1, result.parts[1].num_entries);
     TEST_ASSERT_NOT_NULL(result.parts[1].continuing_file);
     TEST_ASSERT_EQUAL_STRING("a.txt", result.parts[1].continuing_file->filename);
+    TEST_ASSERT_TRUE(result.files[0].may_span_parts);
 
     central_dir_parse_result_free(&result);
 }
@@ -874,6 +916,8 @@ void test_partial_cd_parse_basic(void) {
     TEST_ASSERT_EQUAL_UINT64(local_offset, result.files[0].local_header_offset);
     // Part index: 80 MiB / 8 MiB = 10
     TEST_ASSERT_EQUAL_UINT32(10, result.files[0].part_index);
+    // Directories before the first parsed entry are unknown
+    TEST_ASSERT_TRUE(result.may_have_setgid_dirs);
 
     central_dir_parse_result_free(&result);
 }
@@ -1254,6 +1298,8 @@ int main(void) {
     UNITY_BEGIN();
 
     // EOCD tests
+    RUN_TEST(test_may_span_parts_marks_last_entry_in_part);
+    RUN_TEST(test_setgid_directory_detected);
     RUN_TEST(test_find_eocd_at_end);
     RUN_TEST(test_find_eocd_with_comment);
     RUN_TEST(test_find_eocd_not_found);

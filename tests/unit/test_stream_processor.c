@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 
 // ZIP format constants
 #define ZIP_LOCAL_FILE_HEADER_SIG 0x04034b50
@@ -1425,6 +1426,128 @@ void test_central_directory_in_processing_frames_state(void) {
     free_test_cd_result(cd);
 }
 
+// =============================================================================
+// Metadata restoration: owner, mode, xattrs and mtime
+// =============================================================================
+
+#define TEST_MTIME 1000000000
+
+// Gives the test cd_result's only entry a mode, an mtime and the xattr user.burst_test=v1.
+static void add_test_metadata(struct file_metadata *meta, uint32_t unix_mode) {
+    static const uint8_t xattrs[] = {
+        15, 'u', 's', 'e', 'r', '.', 'b', 'u', 'r', 's', 't', '_', 't', 'e', 's', 't',
+        2, 0, 'v', '1',
+    };
+    meta->unix_mode = unix_mode;
+    meta->has_unix_mode = true;
+    meta->mtime = TEST_MTIME;
+    meta->has_mtime = true;
+    meta->xattrs = malloc(sizeof(xattrs));
+    TEST_ASSERT_NOT_NULL(meta->xattrs);
+    memcpy(meta->xattrs, xattrs, sizeof(xattrs));
+    meta->xattrs_len = sizeof(xattrs);
+}
+
+// Runs one file entry of 100 bytes through a part processor.
+static void extract_one_file(struct central_dir_parse_result *cd, const char *name) {
+    uint8_t buffer[1024];
+    size_t offset = create_local_header(buffer, name);
+    size_t zstd_size = create_test_zstd_frame(buffer + offset, sizeof(buffer) - offset, 100);
+    offset += zstd_size;
+    offset += create_data_descriptor(buffer + offset, 0, (uint32_t)zstd_size, 100);
+
+    struct part_processor_state *state = part_processor_create(0, cd, test_output_dir, BURST_BASE_PART_SIZE);
+    TEST_ASSERT_NOT_NULL(state);
+    TEST_ASSERT_EQUAL(STREAM_PROC_SUCCESS, part_processor_process_data(state, buffer, offset));
+    TEST_ASSERT_EQUAL(STREAM_PROC_SUCCESS, part_processor_finalize(state));
+    part_processor_destroy(state);
+}
+
+static bool has_test_xattr(const char *path) {
+    char value[8];
+    ssize_t len = lgetxattr(path, "user.burst_test", value, sizeof(value));
+    return len == 2 && memcmp(value, "v1", 2) == 0;
+}
+
+// A file that starts and ends in one part gets its metadata when that part closes it.
+void test_metadata_applied_at_close(void) {
+    struct central_dir_parse_result *cd = create_test_cd_result("meta.txt", 0, 0, 100);
+    add_test_metadata(&cd->files[0], 0100640);
+    cd->files[0].may_span_parts = false;
+
+    extract_one_file(cd, "meta.txt");
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/meta.txt", test_output_dir);
+    struct stat st;
+    TEST_ASSERT_EQUAL(0, stat(path, &st));
+    TEST_ASSERT_EQUAL_HEX32(0640, st.st_mode & 07777);
+    TEST_ASSERT_EQUAL_INT64(TEST_MTIME, st.st_mtime);
+    TEST_ASSERT_TRUE(has_test_xattr(path));
+
+    free(cd->files[0].xattrs);
+    free_test_cd_result(cd);
+}
+
+// A file another part may still write to waits for apply_deferred_metadata.
+void test_metadata_deferred_for_file_that_may_span(void) {
+    struct central_dir_parse_result *cd = create_test_cd_result("span.txt", 0, 0, 100);
+    add_test_metadata(&cd->files[0], 0100640);
+    cd->files[0].may_span_parts = true;
+
+    extract_one_file(cd, "span.txt");
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/span.txt", test_output_dir);
+    struct stat st;
+    TEST_ASSERT_EQUAL(0, stat(path, &st));
+    TEST_ASSERT_NOT_EQUAL(TEST_MTIME, st.st_mtime);
+    TEST_ASSERT_FALSE(has_test_xattr(path));
+
+    apply_deferred_metadata(cd, test_output_dir);
+
+    TEST_ASSERT_EQUAL(0, stat(path, &st));
+    TEST_ASSERT_EQUAL_HEX32(0640, st.st_mode & 07777);
+    TEST_ASSERT_EQUAL_INT64(TEST_MTIME, st.st_mtime);
+    TEST_ASSERT_EQUAL_INT64(100, st.st_size);  // Truncated to its size from the central directory
+    TEST_ASSERT_TRUE(has_test_xattr(path));
+
+    free(cd->files[0].xattrs);
+    free_test_cd_result(cd);
+}
+
+// Creating a child moves a directory's mtime, so directories get theirs last.
+void test_directory_mtime_deferred(void) {
+    struct central_dir_parse_result *cd = create_test_cd_result("dir/", 0, 0, 0);
+    add_test_metadata(&cd->files[0], 040750);
+
+    uint8_t buffer[256];
+    size_t offset = create_local_header(buffer, "dir/");
+    offset += create_data_descriptor(buffer + offset, 0, 0, 0);
+    struct part_processor_state *state = part_processor_create(0, cd, test_output_dir, BURST_BASE_PART_SIZE);
+    TEST_ASSERT_NOT_NULL(state);
+    TEST_ASSERT_EQUAL(STREAM_PROC_SUCCESS, part_processor_process_data(state, buffer, offset));
+    TEST_ASSERT_EQUAL(STREAM_PROC_SUCCESS, part_processor_finalize(state));
+    part_processor_destroy(state);
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/dir", test_output_dir);
+    struct stat st;
+    TEST_ASSERT_EQUAL(0, stat(path, &st));
+    TEST_ASSERT_TRUE(S_ISDIR(st.st_mode));
+    TEST_ASSERT_EQUAL_HEX32(0750, st.st_mode & 07777);
+    TEST_ASSERT_NOT_EQUAL(TEST_MTIME, st.st_mtime);
+
+    apply_deferred_metadata(cd, test_output_dir);
+
+    TEST_ASSERT_EQUAL(0, stat(path, &st));
+    TEST_ASSERT_EQUAL_INT64(TEST_MTIME, st.st_mtime);
+    TEST_ASSERT_TRUE(has_test_xattr(path));
+
+    free(cd->files[0].xattrs);
+    free_test_cd_result(cd);
+}
+
 int main(void) {
     UNITY_BEGIN();
 
@@ -1477,6 +1600,9 @@ int main(void) {
     RUN_TEST(test_central_directory_before_expected_offset);
     RUN_TEST(test_central_directory_after_expected_offset);
     RUN_TEST(test_central_directory_in_processing_frames_state);
+    RUN_TEST(test_metadata_applied_at_close);
+    RUN_TEST(test_metadata_deferred_for_file_that_may_span);
+    RUN_TEST(test_directory_mtime_deferred);
 
     return UNITY_END();
 }

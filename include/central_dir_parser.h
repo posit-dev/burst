@@ -128,6 +128,8 @@ struct file_metadata {
     bool has_mtime;
     uint8_t *xattrs;                   // Allocated copy of the 0x4258 field's data, or NULL
     uint16_t xattrs_len;
+    bool may_span_parts;               // Last entry starting in its part: its data may continue into
+                                       // later parts, so its metadata is applied after all parts finish
 
     // ZIP64 tracking
     bool uses_zip64_descriptor;        // True if sizes exceed 32-bit (data descriptor is 24 bytes)
@@ -193,6 +195,8 @@ struct central_dir_parse_result {
     uint64_t central_dir_offset;       // Offset where central directory starts
     uint64_t central_dir_size;         // Size of central directory
     bool is_zip64;                     // Whether ZIP64 structures were detected
+    bool may_have_setgid_dirs;         // A directory entry has S_ISGID, or (partial parse) entries
+                                       // outside this result are unknown
     int error_code;                    // Error code (0 = success)
     char error_message[256];           // Human-readable error message
 };
@@ -309,13 +313,5 @@ int central_dir_parse_partial(const uint8_t *buffer, size_t buffer_size,
  * @param result Result structure to free (can be NULL)
  */
 void central_dir_parse_result_free(struct central_dir_parse_result *result);
-
-/**
- * Set mtimes and extended attributes on every extracted entry.
- *
- * Must run after all parts are written: a later write to a file would clear its
- * security.capability xattr and move its mtime. Failures are warnings.
- */
-void apply_deferred_metadata(const struct central_dir_parse_result *result, const char *output_dir);
 
 #endif // CENTRAL_DIR_PARSER_H

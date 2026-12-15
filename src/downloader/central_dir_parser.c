@@ -4,9 +4,6 @@
 #include <string.h>
 #include <stdio.h>
 #include <sys/stat.h>
-#include <sys/xattr.h>
-#include <fcntl.h>
-#include <errno.h>
 
 // ZIP64 signatures and constants
 #define ZIP64_EOCD_LOCATOR_SIG 0x07064b50
@@ -618,6 +615,13 @@ static int build_part_map(
         }
     }
 
+    // Only the last entry starting in a part can extend past the part's end.
+    for (size_t i = 0; i < num_parts; i++) {
+        if (parts[i].num_entries > 0) {
+            files[parts[i].entries[parts[i].num_entries - 1].file_index].may_span_parts = true;
+        }
+    }
+
     // Determine continuing_file for each part
     // A file continues into part N if its data extends beyond the part boundary
     for (size_t part_idx = 1; part_idx < num_parts; part_idx++) {
@@ -904,6 +908,16 @@ int central_dir_parse_from_cd_buffer(const uint8_t *cd_buffer, size_t cd_buffer_
         return rc;
     }
 
+    for (size_t i = 0; i < result->num_files; i++) {
+        const struct file_metadata *f = &result->files[i];
+        size_t len = strlen(f->filename);
+        bool is_dir = (len > 0 && f->filename[len - 1] == '/') ||
+                      (f->has_unix_mode && S_ISDIR(f->unix_mode));
+        if (is_dir && f->has_unix_mode && (f->unix_mode & S_ISGID)) {
+            result->may_have_setgid_dirs = true;
+        }
+    }
+
     // Build part mapping
     rc = build_part_map(result->files, result->num_files, archive_size, part_size,
                         &result->parts, &result->num_parts);
@@ -1002,6 +1016,8 @@ int central_dir_parse_partial(const uint8_t *buffer, size_t buffer_size,
 
     // Update the central_dir_offset to reflect the actual CD start (not where we started parsing)
     result->central_dir_offset = central_dir_offset;
+    // Directories before the first parsed entry are unknown and may be setgid.
+    result->may_have_setgid_dirs = true;
     // Note: central_dir_size remains as returned by parse (only the portion we parsed)
 
     result->error_code = CENTRAL_DIR_PARSE_SUCCESS;
@@ -1031,57 +1047,4 @@ void central_dir_parse_result_free(struct central_dir_parse_result *result) {
 
     // Zero out structure
     memset(result, 0, sizeof(*result));
-}
-
-void apply_deferred_metadata(const struct central_dir_parse_result *result, const char *output_dir) {
-    if (!result || !output_dir) {
-        return;
-    }
-    size_t dir_len = strlen(output_dir);
-    for (size_t i = 0; i < result->num_files; i++) {
-        const struct file_metadata *meta = &result->files[i];
-        if (!meta->has_mtime && meta->xattrs_len == 0) {
-            continue;
-        }
-        size_t path_len = dir_len + 1 + strlen(meta->filename) + 1;
-        char *path = malloc(path_len);
-        if (!path) {
-            fprintf(stderr, "Warning: out of memory applying metadata\n");
-            return;
-        }
-        snprintf(path, path_len, "%s/%s", output_dir, meta->filename);
-
-        // name_len (1) | name | value_len (2, LE) | value, repeated
-        const uint8_t *p = meta->xattrs;
-        const uint8_t *end = meta->xattrs ? meta->xattrs + meta->xattrs_len : NULL;
-        char name[256];
-        while (p && p + 1 <= end) {
-            size_t name_len = p[0];
-            if (p + 1 + name_len + 2 > end) {
-                break;
-            }
-            memcpy(name, p + 1, name_len);
-            name[name_len] = '\0';
-            size_t value_len = (size_t)p[1 + name_len] | ((size_t)p[2 + name_len] << 8);
-            const uint8_t *value = p + 3 + name_len;
-            if (value + value_len > end) {
-                break;
-            }
-            if (lsetxattr(path, name, value, value_len, 0) != 0) {
-                fprintf(stderr, "Warning: failed to set xattr %s on %s: %s\n", name, path, strerror(errno));
-            }
-            p = value + value_len;
-        }
-
-        if (meta->has_mtime) {
-            struct timespec times[2] = {
-                { .tv_sec = (time_t)meta->mtime, .tv_nsec = 0 },
-                { .tv_sec = (time_t)meta->mtime, .tv_nsec = 0 },
-            };
-            if (utimensat(AT_FDCWD, path, times, AT_SYMLINK_NOFOLLOW) != 0) {
-                fprintf(stderr, "Warning: failed to set mtime on %s: %s\n", path, strerror(errno));
-            }
-        }
-        free(path);
-    }
 }
