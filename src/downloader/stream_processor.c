@@ -819,6 +819,8 @@ void apply_deferred_metadata(const struct central_dir_parse_result *result, cons
     if (!result || !output_dir) {
         return;
     }
+    uint64_t start_ns = burst_profile_get_time_ns();
+    uint64_t entries = 0;
     struct restore_identity id;
     restore_identity_init(&id, result, output_dir);
 
@@ -843,6 +845,7 @@ void apply_deferred_metadata(const struct central_dir_parse_result *result, cons
             break;
         }
         snprintf(path, path_len, "%s/%s", output_dir, meta->filename);
+        entries++;
 
         if (!is_regular) {
             // Owner and mode were set when the directory or symlink was created
@@ -875,6 +878,10 @@ void apply_deferred_metadata(const struct central_dir_parse_result *result, cons
         free(path);
     }
 
+    PROFILE_ADD(g_profile_stats.deferred_metadata_count, entries);
+    PROFILE_ADD(g_profile_stats.deferred_metadata_time_ns, burst_profile_get_time_ns() - start_ns);
+    (void)start_ns;
+    (void)entries;
 }
 
 static int fail_open(struct part_processor_state *state, int error_code, const char *path,
