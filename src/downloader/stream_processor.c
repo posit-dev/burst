@@ -803,8 +803,8 @@ static void apply_xattrs_and_mtime(const struct file_metadata *meta, int fd, con
 
     if (meta->has_mtime) {
         struct timespec times[2] = {
-            { .tv_sec = (time_t)meta->mtime, .tv_nsec = 0 },
-            { .tv_sec = (time_t)meta->mtime, .tv_nsec = 0 },
+            { .tv_sec = (time_t)meta->mtime, .tv_nsec = meta->mtime_nsec },
+            { .tv_sec = (time_t)meta->mtime, .tv_nsec = meta->mtime_nsec },
         };
         int rc = fd >= 0 ? futimens(fd, times)
                          : utimensat(AT_FDCWD, path, times, AT_SYMLINK_NOFOLLOW);

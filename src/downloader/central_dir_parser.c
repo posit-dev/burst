@@ -22,6 +22,7 @@ static bool parse_attr_extra_fields(const uint8_t *extra_field, uint16_t extra_l
                                     struct file_metadata *meta) {
     const uint8_t *ptr = extra_field;
     const uint8_t *end = extra_field + extra_len;
+    bool mtime_from_ntfs = false;
 
     while (ptr + 4 <= end) {
         uint16_t header_id;
@@ -33,11 +34,25 @@ static bool parse_attr_extra_fields(const uint8_t *extra_field, uint16_t extra_l
             return true;
         }
 
-        if (header_id == ZIP_EXTRA_TIMESTAMP_ID && data_size >= 5 && (ptr[0] & 0x01)) {
+        if (header_id == ZIP_EXTRA_TIMESTAMP_ID && data_size >= 5 && (ptr[0] & 0x01) &&
+            !mtime_from_ntfs) {
             uint32_t m = (uint32_t)ptr[1] | ((uint32_t)ptr[2] << 8) |
                          ((uint32_t)ptr[3] << 16) | ((uint32_t)ptr[4] << 24);
             meta->mtime = (int32_t)m;
+            meta->mtime_nsec = 0;
             meta->has_mtime = true;
+        } else if (header_id == ZIP_EXTRA_NTFS_ID && data_size >= 32 &&
+                   ptr[4] == 1 && ptr[5] == 0 && ptr[6] >= 24 && ptr[7] == 0) {
+            // Reserved (4) | Tag 1 (2) | Size (2) | Mtime (8, 100 ns since 1601) | ...
+            // More precise than 0x5455, and not limited to 1901-2038, so it wins.
+            uint64_t ft = 0;
+            for (int b = 7; b >= 0; b--) {
+                ft = (ft << 8) | ptr[8 + b];
+            }
+            meta->mtime = (int64_t)(ft / 10000000ULL) - 11644473600LL;
+            meta->mtime_nsec = (uint32_t)(ft % 10000000ULL) * 100;
+            meta->has_mtime = true;
+            mtime_from_ntfs = true;
         } else if (header_id == ZIP_EXTRA_BURST_XATTR_ID && data_size >= 1 && ptr[0] == 1 &&
                    meta->xattrs == NULL) {
             meta->xattrs = malloc(data_size - 1u + 1u);

@@ -124,7 +124,8 @@ struct file_metadata {
     bool has_unix_mode;                // True if unix_mode was extracted
     bool has_unix_extra;               // True if uid/gid were extracted from extra field
     bool is_symlink;                   // True if (unix_mode & S_IFMT) == S_IFLNK
-    int64_t mtime;                     // Unix seconds (from 0x5455 extra field)
+    int64_t mtime;                     // Unix seconds (0x000A NTFS field, else 0x5455)
+    uint32_t mtime_nsec;               // Nanoseconds, from the NTFS field only
     bool has_mtime;
     uint8_t *xattrs;                   // Allocated copy of the 0x4258 field's data, or NULL
     uint16_t xattrs_len;

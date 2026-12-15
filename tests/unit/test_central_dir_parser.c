@@ -448,6 +448,48 @@ void test_setgid_directory_detected(void) {
     central_dir_parse_result_free(&result);
 }
 
+// Builds a one-entry central directory plus EOCD whose entry carries the given extra field.
+static size_t build_cd_with_extra(uint8_t *buf, const uint8_t *extra, uint16_t extra_len) {
+    memset(buf, 0, 46 + 5 + extra_len + 22);
+    buf[0] = 0x50; buf[1] = 0x4b; buf[2] = 0x01; buf[3] = 0x02;
+    buf[28] = 5;
+    memcpy(buf + 30, &extra_len, 2);
+    memcpy(buf + 46, "a.txt", 5);
+    memcpy(buf + 51, extra, extra_len);
+    uint32_t cd_size = 51u + extra_len;
+    uint8_t *eocd = buf + cd_size;
+    eocd[0] = 0x50; eocd[1] = 0x4b; eocd[2] = 0x05; eocd[3] = 0x06;
+    eocd[8] = 1;
+    eocd[10] = 1;
+    memcpy(eocd + 12, &cd_size, 4);
+    return cd_size + 22;  // CD offset 0: the archive is just the CD and EOCD
+}
+
+// The NTFS field's mtime has nanoseconds and a wider range, so it wins over 0x5455 in either order.
+void test_ntfs_mtime_preferred_over_extended_timestamp(void) {
+    static const uint8_t ut[9] = { 0x55, 0x54, 5, 0, 0x01, 0x10, 0x27, 0, 0 };  // mtime 10000
+    // NTFS: mtime 1960-01-01 00:00:00.1234567 UTC, i.e. (11644473600 - 315619200) s + 1234567 * 100 ns
+    uint8_t ntfs[36] = { 0x0A, 0x00, 32, 0, 0, 0, 0, 0, 1, 0, 24, 0 };
+    uint64_t ft = (11644473600ULL - 315619200ULL) * 10000000ULL + 1234567ULL;
+    memcpy(ntfs + 12, &ft, 8);
+
+    for (int order = 0; order < 2; order++) {
+        uint8_t extra[45];
+        memcpy(extra, order == 0 ? ut : ntfs, order == 0 ? 9 : 36);
+        memcpy(extra + (order == 0 ? 9 : 36), order == 0 ? ntfs : ut, order == 0 ? 36 : 9);
+        uint8_t buf[46 + 5 + sizeof(extra) + 22];
+        size_t len = build_cd_with_extra(buf, extra, sizeof(extra));
+
+        struct central_dir_parse_result result;
+        TEST_ASSERT_EQUAL_INT(CENTRAL_DIR_PARSE_SUCCESS,
+                              central_dir_parse(buf, len, len, BURST_BASE_PART_SIZE, &result));
+        TEST_ASSERT_TRUE(result.files[0].has_mtime);
+        TEST_ASSERT_EQUAL_INT64(-315619200LL, result.files[0].mtime);
+        TEST_ASSERT_EQUAL_UINT32(123456700u, result.files[0].mtime_nsec);
+        central_dir_parse_result_free(&result);
+    }
+}
+
 void test_entries_sorted_by_offset(void) {
     // Create a ZIP where central directory order differs from archive order
     // We'll swap the order of central directory headers
@@ -1300,6 +1342,7 @@ int main(void) {
     // EOCD tests
     RUN_TEST(test_may_span_parts_marks_last_entry_in_part);
     RUN_TEST(test_setgid_directory_detected);
+    RUN_TEST(test_ntfs_mtime_preferred_over_extended_timestamp);
     RUN_TEST(test_find_eocd_at_end);
     RUN_TEST(test_find_eocd_with_comment);
     RUN_TEST(test_find_eocd_not_found);
